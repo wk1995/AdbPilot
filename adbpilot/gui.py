@@ -20,7 +20,10 @@ from typing import Any, Callable
 from . import __version__
 from .adb_download import ADB_VERSIONS, default_download_root, download_platform_tools, open_directory
 from .client import AdbClient, capability_summary, pairing_status_text
-from .errors import AdbDownloadError, AdbNotFoundError, AdbPilotError, PairingCodeError, WirelessAddressError
+from .errors import (
+    AdbDownloadError, AdbNotFoundError, AdbPairingError, AdbPilotError,
+    AdbWifiCapabilityError, DeviceSelectionError, PairingCodeError, WirelessAddressError,
+)
 from .history import load_devices, log_path, recent_events
 from .models import Device, RunningProcess
 from .packages import DependencyRequest, install_dependency
@@ -1234,6 +1237,8 @@ class AdbPilotGui(BaseTk):
 
     def _close_app(self) -> None:
         self.mdns_stop.set()
+        if self.qr_pair_cancel_event is not None:
+            self.qr_pair_cancel_event.set()
         self.mdns_adapter.cancel_mdns_discovery()
         self._stop_macos_floating_window()
         if self.floating_window is not None and self.floating_window.winfo_exists():
@@ -1568,9 +1573,9 @@ class AdbPilotGui(BaseTk):
             except queue.Empty:
                 break
 
+            if label.startswith("扫码配对:") and label.split(":", 2)[1] != str(self.qr_pair_session):
+                continue
             if kind == "progress":
-                if label.startswith("扫码配对:") and label.split(":", 2)[1] != str(self.qr_pair_session):
-                    continue
                 message = str(payload).split("\n", 1)[0]
                 if label == "下载 adb":
                     self._update_adb_download_progress(message)
@@ -1589,14 +1594,12 @@ class AdbPilotGui(BaseTk):
                 elif payload is not None:
                     self._append_output(f"{payload}\n")
             else:
-                if label.startswith("扫码配对:") and label.split(":", 2)[1] != str(self.qr_pair_session):
-                    continue
                 if callback:
                     callback(payload)
                 if label != "设备监听":
                     self.status_var.set(f"失败：{label}")
                     self._append_output(f"错误：{payload}\n")
-                if label.startswith("扫码配对"):
+                if label.startswith("扫码配对") and not callback:
                     self.qr_pair_status_var.set("扫码配对失败，请查看输出日志")
                 if label == "安装依赖":
                     self.qr_pair_status_var.set("依赖安装失败，请查看输出日志")
@@ -1825,21 +1828,22 @@ class AdbPilotGui(BaseTk):
         self.after(self.DEVICE_POLL_INTERVAL_MS, self._poll_devices)
 
     def _read_devices_and_recover(self, client: AdbClient) -> tuple[list[Device], MdnsRecoveryResult | None]:
+        def wireless_busy() -> bool:
+            return (self.mdns_manual_restart_running or getattr(self, "pairing_in_progress", False)
+                    or getattr(self, "wireless_busy", False)
+                    or any(not event.is_set() for event in getattr(self, "qr_pair_worker_events", ())))
+
         # Serialize the entire bounded probe/restart with refresh and manual restart.
         with self.adb_service_lock:
             if self.mdns_stop.is_set():
                 return [], None
             devices = client.devices()
-            if (devices or self.mdns_manual_restart_running
-                    or getattr(self, "pairing_in_progress", False) or getattr(self, "wireless_busy", False)):
+            if devices or wireless_busy():
                 return devices, None
             result = client.recover_stale_mdns(
                 controller=self.mdns_recovery,
                 adapter=self.mdns_adapter,
-                cancelled=lambda: (self.mdns_stop.is_set() or self.client is not client
-                                   or self.mdns_manual_restart_running
-                                   or getattr(self, "pairing_in_progress", False)
-                                   or getattr(self, "wireless_busy", False)),
+                cancelled=lambda: self.mdns_stop.is_set() or self.client is not client or wireless_busy(),
                 progress=lambda message: self.result_queue.put(("progress", "mDNS 自动恢复", message, None)),
             )
             if result.restarted or result.devices_after:
@@ -2057,8 +2061,10 @@ class AdbPilotGui(BaseTk):
         def failed(exc: Exception) -> None:
             if session != self.qr_pair_session:
                 return
-            cancelled = "已取消" in str(exc)
-            self._finish_qr_pairing("扫码已取消。" if cancelled else "扫码配对已结束，这个二维码不能再用。")
+            reason = "扫码配对失败，请查看输出日志。"
+            if isinstance(exc, (DeviceSelectionError, AdbPairingError, AdbWifiCapabilityError)) and str(exc):
+                reason = str(exc).splitlines()[0]
+            self._finish_qr_pairing(reason)
 
         completed = threading.Event()
         self.qr_pair_worker_done = completed
@@ -2068,7 +2074,7 @@ class AdbPilotGui(BaseTk):
         def pair() -> str:
             try:
                 return self._get_client().pair_by_qr(
-                    service_name, password, cancelled=cancel_event.is_set,
+                    service_name, password, cancelled=cancel_event.is_set, adapter=self.mdns_adapter,
                     progress=lambda message: self.result_queue.put(
                         ("progress", f"扫码配对:{session}", message, None)
                     ),
@@ -2077,7 +2083,7 @@ class AdbPilotGui(BaseTk):
                 completed.set()
 
         self._run_async(
-            f"扫码配对:{session}:{service_name}",
+            f"扫码配对:{session}",
             pair,
             done,
             failed,
@@ -2143,6 +2149,8 @@ class AdbPilotGui(BaseTk):
         return True
 
     def _finish_qr_pairing(self, message: str) -> None:
+        self._pending_qr_payload = ""
+        self.qr_pair_image = None
         content = getattr(self, "qr_pair_content", None)
         window = getattr(self, "qr_pair_window", None)
         if content is None or window is None or not window.winfo_exists():
@@ -2152,7 +2160,7 @@ class AdbPilotGui(BaseTk):
             child.destroy()
         mosaic = qr_pairing_mosaic()
         ttk.Label(content, text=mosaic, font=mono_font(11), justify=tk.CENTER).pack(pady=(12, 8))
-        ttk.Label(content, text=message, style="Muted.TLabel", wraplength=320, justify=tk.CENTER).pack(pady=(0, 8))
+        ttk.Label(content, text="二维码已失效，请重新生成。", style="Muted.TLabel", wraplength=320, justify=tk.CENTER).pack(pady=(0, 8))
         button = getattr(self, "qr_pair_restart_button", None)
         if button is not None and button.winfo_exists():
             button.pack(side=tk.RIGHT, padx=(0, 8))
@@ -2256,8 +2264,11 @@ class AdbPilotGui(BaseTk):
         )
 
     def _close_qr_pairing_window(self, cancel: bool = True) -> None:
+        self._pending_qr_payload = ""
+        self.qr_pair_image = None
         if cancel and self.qr_pair_cancel_event is not None:
             self.qr_pair_cancel_event.set()
+            self.qr_pair_session += 1
         if self.qr_pair_window is not None and self.qr_pair_window.winfo_exists():
             self.qr_pair_window.destroy()
 
