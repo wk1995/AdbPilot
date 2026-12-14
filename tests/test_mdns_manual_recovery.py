@@ -11,7 +11,7 @@ from adbpilot.client import AdbClient
 from adbpilot.errors import AdbCommandError, AdbPilotError, DeviceSelectionError
 from adbpilot.gui import AdbPilotGui
 from adbpilot.mdns import MdnsRecoveryConfig, MdnsRecoveryController, MdnsRecoveryResult, MdnsRecoveryState, MdnsService, SystemMdnsDiscovery
-from adbpilot.models import Device
+from adbpilot.models import Device, WirelessPairingResult
 
 
 class Value:
@@ -35,7 +35,7 @@ class ManualMdnsRecoveryTests(unittest.TestCase):
         self.button.winfo_exists.return_value = True
         self.gui = SimpleNamespace(
             client=self.client, devices=[self.phone], adb_service_lock=threading.Lock(),
-            mdns_stop=threading.Event(), mdns_recovery=MdnsRecoveryController(),
+            mdns_stop=threading.Event(), mdns_recovery=MdnsRecoveryController(), mdns_adapter=Mock(),
             mdns_manual_restart_running=False, mdns_restart_buttons=[self.button],
             mdns_recovery_blocked=False, mdns_recovery_notice_var=Value(),
             wireless_status_var=Value(), qr_pair_status_var=Value(), pairing_in_progress=False, wireless_busy=False,
@@ -105,6 +105,18 @@ class ManualMdnsRecoveryTests(unittest.TestCase):
                     self.client.recover_stale_mdns.assert_not_called()
                 finally:
                     setattr(self.gui, name, False)
+
+    def test_automatic_restart_waits_for_every_qr_worker(self):
+        self.client.devices.return_value = []
+        previous, current = threading.Event(), threading.Event()
+        self.gui.qr_pair_worker_events = [previous, current]
+        current.set()
+        self.assertEqual(AdbPilotGui._read_devices_and_recover(self.gui, self.client), ([], None))
+        self.client.recover_stale_mdns.assert_not_called()
+        previous.set()
+        self.client.recover_stale_mdns.return_value = MdnsRecoveryResult("interval")
+        AdbPilotGui._read_devices_and_recover(self.gui, self.client)
+        self.client.recover_stale_mdns.assert_called_once()
 
     def test_automatic_recovery_cancels_when_manual_wireless_operation_starts(self):
         self.client.devices.return_value = []
@@ -420,11 +432,13 @@ class QrCancellationBoundaryTests(unittest.TestCase):
         for partial_failure in (False, True):
             with self.subTest(partial_failure=partial_failure):
                 client = object.__new__(AdbClient)
+                client.platform_adapter = Mock(system="linux")
+                client._record = Mock()
                 services = ("studio-test _adb-tls-pairing._tcp 192.0.2.8:37000\n"
                             "phone-a _adb-tls-connect._tcp 192.0.2.8:38000\n"
                             "phone-b _adb-tls-connect._tcp 192.0.2.9:38000\n")
                 client.mdns_services = Mock(side_effect=lambda: "" if client.mdns_services.call_count == 1 else services)
-                client.pair = Mock(return_value=SimpleNamespace(paired=True, next_action="paired"))
+                client.pair = Mock(return_value=WirelessPairingResult("paired_waiting_for_connect", True, False, "192.0.2.8:37000"))
                 client.connect = Mock(side_effect=[
                     AdbCommandError("failed", 1, "", "") if partial_failure else "connected",
                     "connected",
@@ -444,6 +458,8 @@ class QrCancellationBoundaryTests(unittest.TestCase):
         for phase in ("before_initial", "initial_query", "poll_query", "pair", "connect"):
             with self.subTest(phase=phase):
                 client = object.__new__(AdbClient)
+                client.platform_adapter = Mock(system="linux")
+                client._record = Mock()
                 cancel = threading.Event()
                 progress = []
                 if phase == "before_initial":
@@ -457,7 +473,7 @@ class QrCancellationBoundaryTests(unittest.TestCase):
 
                 def pair(*args, **kwargs):
                     cancel.set()
-                    return SimpleNamespace(paired=True, next_action="paired")
+                    return WirelessPairingResult("paired_waiting_for_connect", True, False, "192.0.2.8:37000")
 
                 def connect(*args, **kwargs):
                     cancel.set()

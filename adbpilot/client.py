@@ -488,6 +488,8 @@ class AdbClient:
         if outcome == "failed":
             category = classify_pair_failure(result.stdout, result.stderr)
             message = wifi_error_message(category)
+            if allow_qr_secret and category == "pair_rejected":
+                message = "手机未接受配对请求。请退出手机扫码页面，重新生成二维码后再扫。"
             self._record("pair", ok=False, address=pairing_address, message=message, detail=category)
             raise AdbPairingError(
                 message,
@@ -517,7 +519,7 @@ class AdbClient:
                 "pair",
                 ok=True,
                 address=explicit_address or pairing_address,
-                serial=appeared.serial,
+                serial="" if allow_qr_secret else appeared.serial,
                 state=appeared.state,
                 model=self._device_model(appeared),
                 message="配对后设备已出现",
@@ -563,9 +565,13 @@ class AdbClient:
                 next_action="已使用无线调试主页上的连接地址完成连接。",
                 capabilities=capabilities,
             )
-        self._record("pair", ok=True, address=pairing_address, message="配对完成，等待填写连接地址")
+        self._record(
+            "pair", ok=True, address=pairing_address,
+            message="扫码配对完成，等待设备上线" if allow_qr_secret else "配对完成，等待填写连接地址",
+        )
         return WirelessPairingResult(
             status="paired_waiting_for_connect",
+            paired_guid=guid[1] if allow_qr_secret and guid else "",
             paired=True,
             connected=False,
             pairing_address=pairing_address,
@@ -706,15 +712,9 @@ class AdbClient:
         timeout: int = 120,
         progress: Callable[[str], None] | None = None,
         cancelled: Callable[[], bool] | None = None,
+        adapter: PlatformAdapter | None = None,
     ) -> str:
-        """Complete a QR pairing session and connect every newly discovered device.
-
-        Android versions differ in what they advertise after a QR scan. Some
-        expose a pairing service first, while others expose the TLS connect
-        service immediately after the scan. The connect service is authoritative
-        for this GUI, so it must be accepted as a successful scan result.
-        """
-
+        """Prefer the paired TLS identity. Older devices may only publish new connect services."""
         def report(message: str) -> None:
             if progress:
                 progress(message)
@@ -727,84 +727,117 @@ class AdbClient:
                 report("扫码配对：退出扫码匹配状态（已取消）")
                 raise DeviceSelectionError("扫码配对已取消")
 
+        def snapshot() -> list[dict[str, str]]:
+            check_cancelled()
+            try:
+                services = parse_mdns_services(self.mdns_services())
+            except Exception:
+                report("扫码配对：退出扫码匹配状态（异常）")
+                raise
+            check_cancelled()
+            return services
+
+        def connected() -> str:
+            message = "扫码配对完成，手机已自动连接。"
+            self._record("qr", ok=True, message=message)
+            report("扫码配对：退出扫码匹配状态（完成）")
+            return message
+
         report("扫码配对：进入等待扫码状态")
-        check_cancelled()
-        try:
-            initial_services = parse_mdns_services(self.mdns_services())
-        except Exception:
-            report("扫码配对：退出扫码匹配状态（异常）")
-            raise
-        check_cancelled()
+        initial_services = snapshot()
         known_connect_addresses = {
             service["address"]
             for service in initial_services
-            if is_mdns_service_type(service.get("type", ""), "adb-tls-connect._tcp")
+            if is_mdns_service_type(service["type"], "adb-tls-connect._tcp")
         }
         report(f"扫码配对：当前已发现 {len(known_connect_addresses)} 个连接服务")
 
-        deadline = time.monotonic() + timeout
-        pairing_attempted = False
-        pairing_output = ""
-        discovered: dict[str, dict[str, str]] = {}
-        last_services = ""
+        resolver = adapter or self.platform_adapter
+        start = time.monotonic()
+        deadline = start + timeout
+        next_lookup = start + 2
+
+        def bonjour(name: str, kind: str) -> str | None:
+            nonlocal next_lookup
+            if resolver.system != "darwin" or time.monotonic() < next_lookup:
+                return None
+            next_lookup = time.monotonic() + 3
+            address = resolver.resolve_qr_service(name, kind, cancelled=is_cancelled)
+            check_cancelled()
+            if address:
+                stage = "配对" if kind == "_adb-tls-pairing._tcp" else "连接"
+                message = f"ADB 未发现目标，已通过 Bonjour 找到{stage}服务。"
+                self._record("qr-discovery", ok=True, message=message)
+                report(message)
+            return address
+
+        pair_address: str | None = None
+        paired_guid = ""
+        discovered: list[str] = []
         collect_until: float | None = None
-        post_pair_deadline: float | None = None
-
         while time.monotonic() < deadline:
-            check_cancelled()
-            last_services = self.mdns_services()
-            check_cancelled()
-            services = parse_mdns_services(last_services)
+            services = snapshot()
+            if not pair_address:
+                pairing = find_mdns_service(services, name=service_name, service_type="_adb-tls-pairing._tcp")
+                pair_address = pairing["address"] if pairing else bonjour(service_name, "_adb-tls-pairing._tcp")
+                if pair_address:
+                    check_cancelled()
+                    report("扫码配对：已发现手机，正在配对")
+                    try:
+                        result = self.pair(pair_address, password, wait_for_device_seconds=2, allow_qr_secret=True)
+                    except Exception:
+                        report("扫码配对：退出扫码匹配状态（异常）")
+                        raise
+                    check_cancelled()
+                    if not result.paired:
+                        raise DeviceSelectionError(result.next_action)
+                    if result.connected:
+                        return connected()
+                    paired_guid = result.paired_guid
+                    report("扫码配对：配对成功，正在等待手机上线")
+                    deadline = min(deadline, time.monotonic() + 45)
+                    next_lookup = time.monotonic()
+                    if paired_guid:
+                        # Discard pre-pair candidates and re-query after the TLS handshake.
+                        discovered.clear()
+                        continue
 
-            pairing_service = find_mdns_service(
-                services,
-                name=service_name,
-                service_type="adb-tls-pairing._tcp",
-            )
-            if pairing_service and not pairing_attempted:
-                pairing_attempted = True
-                pair_address = pairing_service["address"]
-                report(f"扫码配对：发现配对服务 {pair_address}，正在执行 adb pair")
-                try:
-                    pairing_result = self.pair(
-                        pair_address,
-                        password,
-                        wait_for_device_seconds=0,
-                        allow_qr_secret=True,
-                    )
-                    pairing_output = pairing_result.next_action if pairing_result.paired else ""
-                except Exception:
-                    report("扫码配对：退出扫码匹配状态（异常）")
-                    raise
+            if paired_guid:
+                appeared = self._wait_for_paired_tls_device(paired_guid, 0)
                 check_cancelled()
-                report(f"扫码配对：adb pair 完成{f'：{pairing_output}' if pairing_output else ''}")
-                post_pair_deadline = min(deadline, time.monotonic() + 45)
-
-            for service in services:
-                if not is_mdns_service_type(service.get("type", ""), "adb-tls-connect._tcp"):
-                    continue
-                address = service["address"]
-                if address in known_connect_addresses or address in discovered:
-                    continue
-                discovered[address] = service
-                collect_until = time.monotonic() + 3
-                report(f"扫码配对：发现连接服务 {service['name']} -> {address}")
-
-            if discovered and collect_until is not None and time.monotonic() >= collect_until:
-                break
-            if pairing_attempted and not discovered and post_pair_deadline is not None:
-                if time.monotonic() >= post_pair_deadline:
+                if appeared:
+                    return connected()
+                target = find_mdns_service(services, name=paired_guid, service_type="_adb-tls-connect._tcp")
+                address = target["address"] if target else bonjour(paired_guid, "_adb-tls-connect._tcp")
+                if address and address != pair_address:
+                    discovered.append(address)
+                    break
+            else:
+                # With no GUID, accept a pre-existing port only for the host just paired.
+                for service in services:
+                    if not is_mdns_service_type(service["type"], "adb-tls-connect._tcp"):
+                        continue
+                    address = service["address"]
+                    if address == pair_address or address in discovered:
+                        continue
+                    if address in known_connect_addresses and (
+                        not pair_address or mdns_address_host(address) != mdns_address_host(pair_address)
+                    ):
+                        continue
+                    discovered.append(address)
+                    collect_until = time.monotonic() + 3
+                    report(f"扫码配对：发现连接服务 {address}")
+                if discovered and collect_until is not None and time.monotonic() >= collect_until:
                     break
             time.sleep(1)
 
         check_cancelled()
         if not discovered:
-            detail = last_services.strip() or "<empty>"
-            message = (
-                "扫码配对：超时，未发现新的 ADB 连接服务。\n"
-                "请确认手机和电脑在同一个 Wi-Fi，并在手机无线调试中选择“使用二维码配对设备”。\n"
-                f"最近一次 mdns services 输出：\n{detail}"
-            )
+            if pair_address:
+                message = "配对成功，但手机尚未上线。请将无线调试主页的 IP 和端口填入「连接地址」并点击「连接」。"
+            else:
+                message = "未发现扫码配对服务。请确认手机与电脑在同一局域网，重新生成二维码。仍失败时可重启 ADB 并重新检测。"
+            self._record("qr", ok=False, message=message)
             report(message)
             report("扫码配对：退出扫码匹配状态（失败）")
             raise DeviceSelectionError(message)
@@ -816,9 +849,8 @@ class AdbClient:
 
         outputs: list[str] = []
         failures: list[str] = []
-        for service in discovered.values():
+        for address in discovered:
             check_cancelled()
-            address = service["address"]
             report(f"扫码配对：正在连接 {address}")
             try:
                 connect_output = self.connect(address)
@@ -832,16 +864,16 @@ class AdbClient:
             report(f"扫码配对：连接完成 {address}")
 
         if not outputs:
-            message = "扫码配对：发现设备，但所有 ADB 连接均失败。\n" + "\n".join(failures)
+            message = ("已配对，但连接失败。请使用无线调试主页的连接地址重试。" if pair_address
+                       else "发现了设备，但无法连接。请重新生成二维码并扫码配对。")
+            self._record("qr", ok=False, message=message)
             report("扫码配对：退出扫码匹配状态（失败）")
-            raise DeviceSelectionError(message)
+            raise DeviceSelectionError(message + "\n" + "\n".join(failures))
 
-        result_lines = []
-        if pairing_output:
-            result_lines.append(pairing_output)
-        result_lines.extend(outputs)
+        result_lines = list(outputs)
         if failures:
             result_lines.append("部分设备连接失败：\n" + "\n".join(failures))
+        self._record("qr", ok=True, message=f"扫码连接完成，成功 {len(outputs)} 台，失败 {len(failures)} 台")
         report(f"扫码配对：完成，成功连接 {len(outputs)} 台设备")
         report("扫码配对：退出扫码匹配状态（完成）")
         return "\n".join(result_lines)

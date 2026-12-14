@@ -72,3 +72,5 @@ class WirelessPairingResult:
     device_serial: str = ""
     next_action: str = ""
     capabilities: AdbWifiCapabilities | None = None
+    # Ephemeral lookup key for QR fallback only. Keep out of CLI and diagnostics.
+    paired_guid: str = field(default="", repr=False)
