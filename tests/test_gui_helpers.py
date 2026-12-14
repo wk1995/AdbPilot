@@ -1,6 +1,7 @@
 import os
 import queue
 import threading
+import tkinter as tk
 import unittest
 from tkinter import TclError
 from pathlib import Path
@@ -171,6 +172,71 @@ class GuiHelperTests(unittest.TestCase):
         gui._client_settings = lambda: AdbPilotGui._client_settings(gui)
         gui._prepare_client_async = lambda *args, **kwargs: AdbPilotGui._prepare_client_async(gui, *args, **kwargs)
         return gui
+
+    def make_device_view(self):
+        gui = AdbPilotGui.__new__(AdbPilotGui)
+        gui.devices = None
+        gui.device_rows = {}
+        gui.device_table = Mock()
+        gui.device_table.get_children.return_value = ()
+        gui.selected_serial_var = FakeVar()
+        gui.locked_serial_var = FakeVar()
+        gui.log_package_var = FakeVar()
+        gui._get_client = Mock()
+        gui._get_client.return_value.note_device_changes.return_value = []
+        gui._append_output = Mock()
+        gui._update_mdns_recovery_notice = Mock()
+        gui._update_lock_status = Mock()
+        gui._render_floating_devices = Mock()
+        return gui
+
+    def test_unchanged_polls_skip_rendering_and_history_but_manual_refresh_works(self):
+        gui = self.make_device_view()
+        phone = Device("phone", "unauthorized", {"model": "test"})
+        for _ in range(10):
+            gui._render_polled_devices([phone])
+        gui.device_table.insert.assert_called_once()
+        gui._render_floating_devices.assert_called_once()
+        history = gui._get_client.return_value.note_device_changes
+        history.assert_called_once_with([], [phone])
+        gui._render_devices([phone])
+        self.assertEqual(gui.device_table.insert.call_count, 2)
+        history.assert_called_with([phone], [phone])
+
+    def test_poll_preserves_actual_previous_state_and_detects_detail_changes(self):
+        gui = self.make_device_view()
+        offline = Device("phone", "offline", {"model": "test"})
+        online = Device("phone", "device", {"model": "test"})
+        usb = Device("phone", "device", {"model": "test", "usb": "1-2"})
+        gui._render_polled_devices([offline])
+        gui._render_polled_devices([offline, online])
+        history = gui._get_client.return_value.note_device_changes
+        history.assert_called_with([offline], [online])
+        gui._render_polled_devices([usb])
+        history.assert_called_with([online], [usb])
+        gui._render_polled_devices([])
+        history.assert_called_with([usb], [])
+        self.assertEqual(gui.device_rows["phone"]["state"], "已断开")
+
+    def test_initial_empty_poll_and_locked_selection_on_unchanged_poll(self):
+        gui = self.make_device_view()
+        gui._render_polled_devices([])
+        gui.locked_serial_var.set("locked")
+        gui._render_polled_devices([])
+        gui._update_mdns_recovery_notice.assert_called_once_with([])
+        self.assertEqual(gui.selected_serial_var.get(), "locked")
+
+    def test_output_keeps_recent_lines_after_multiline_insert(self):
+        try:
+            root = tk.Tk()
+        except TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        gui = SimpleNamespace(output=tk.Text(root), OUTPUT_MAX_LINES=3)
+        AdbPilotGui._append_output(gui, "old\n")
+        AdbPilotGui._append_output(gui, "discard\nfirst\nsecond\nthird\n")
+        self.assertEqual(gui.output.get("1.0", "end-1c"), "first\nsecond\nthird\n")
 
     def test_background_poll_updates_devices_after_recovery_via_queue(self):
         phone = Device("example:5555", "device")

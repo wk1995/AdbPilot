@@ -209,6 +209,7 @@ class AdbPilotGui(BaseTk):
     """Windows-friendly visual interface backed by the existing AdbClient."""
 
     DEVICE_POLL_INTERVAL_MS = 3000
+    OUTPUT_MAX_LINES = 2000
 
     def __init__(self) -> None:
         super().__init__()
@@ -219,7 +220,8 @@ class AdbPilotGui(BaseTk):
 
         self.client: AdbClient | None = None
         self.adb_service_lock = threading.Lock()
-        self.devices: list[Device] = []
+        # None distinguishes the first empty result from an unchanged empty list.
+        self.devices: list[Device] | None = None
         self.device_rows: dict[str, dict[str, Any]] = {}
         self.device_poll_running = False
         self.manual_refresh_in_progress = False
@@ -1608,6 +1610,7 @@ class AdbPilotGui(BaseTk):
     def _append_output(self, text: str) -> None:
         timestamp = time.strftime("%H:%M:%S")
         self.output.insert(tk.END, f"[{timestamp}] {text}")
+        self.output.delete("1.0", f"end-1c - {self.OUTPUT_MAX_LINES} lines linestart")
         self.output.see(tk.END)
 
     def _on_device_selected(self, event: tk.Event[Any]) -> None:
@@ -1862,20 +1865,21 @@ class AdbPilotGui(BaseTk):
         self._render_devices(devices, mark_disconnected=True, noisy=False)
 
     def _render_devices(self, devices: list[Device], *, mark_disconnected: bool = True, noisy: bool = True) -> None:
-        previous_connected = {
-            serial
-            for serial, row in self.device_rows.items()
-            if row.get("state") != "已断开"
-        }
         unique_devices: dict[str, Device] = {}
         for device in devices:
             previous = unique_devices.get(device.serial)
             if previous is None or (not previous.is_ready and device.is_ready):
                 unique_devices[device.serial] = device
         devices = list(unique_devices.values())
+        current_serials = set(unique_devices)
+        self._sync_device_selection(devices, current_serials)
+        if not noisy and devices == self.devices:
+            return
+
+        previous_devices = self.devices or []
+        previous_connected = {device.serial for device in previous_devices}
         self.devices = devices
         self._update_mdns_recovery_notice(devices)
-        current_serials = {device.serial for device in devices}
         for item in self.device_table.get_children():
             self.device_table.delete(item)
         next_rows: dict[str, dict[str, Any]] = {}
@@ -1908,19 +1912,7 @@ class AdbPilotGui(BaseTk):
 
         self.device_table.tag_configure("disconnected", foreground="#9ca3af")
         self.device_rows = next_rows
-        self._record_rendered_device_changes(previous_connected, devices)
-
-        selected = self.selected_serial_var.get().strip()
-        locked = self.locked_serial_var.get().strip()
-        if locked:
-            self.selected_serial_var.set(locked)
-        elif selected and selected not in current_serials:
-            self.selected_serial_var.set("")
-            self.log_package_var.set("")
-            self._append_output(f"设备已断开：{selected}\n")
-        elif not selected and devices:
-            ready = next((device for device in devices if device.is_ready), devices[0])
-            self.selected_serial_var.set(ready.serial)
+        self._record_rendered_device_changes(previous_devices, devices)
 
         disconnected = sorted(previous_connected - current_serials)
         connected = sorted(current_serials - previous_connected)
@@ -1935,8 +1927,21 @@ class AdbPilotGui(BaseTk):
         self._update_lock_status()
         self._render_floating_devices()
 
-    def _record_rendered_device_changes(self, previous_connected: set[str], devices: list[Device]) -> None:
-        before = [Device(serial, "device", {}) for serial in previous_connected]
+    def _sync_device_selection(self, devices: list[Device], current_serials: set[str]) -> None:
+        selected = self.selected_serial_var.get().strip()
+        locked = self.locked_serial_var.get().strip()
+        if locked:
+            if selected != locked:
+                self.selected_serial_var.set(locked)
+        elif selected and selected not in current_serials:
+            self.selected_serial_var.set("")
+            self.log_package_var.set("")
+            self._append_output(f"设备已断开：{selected}\n")
+        elif not selected and devices:
+            ready = next((device for device in devices if device.is_ready), devices[0])
+            self.selected_serial_var.set(ready.serial)
+
+    def _record_rendered_device_changes(self, before: list[Device], devices: list[Device]) -> None:
         try:
             messages = self._get_client().note_device_changes(before, devices)
         except Exception as exc:  # noqa: BLE001 - history must not block the device list.
