@@ -205,6 +205,19 @@ def qr_pairing_mosaic(columns: int = 15, rows: int = 9) -> str:
     return "\n".join(lines)
 
 
+def _start_poll_worker() -> queue.SimpleQueue[Callable[[], None] | None]:
+    """Reuse one daemon thread for recurring subprocess calls on macOS and Windows."""
+    tasks: queue.SimpleQueue[Callable[[], None] | None] = queue.SimpleQueue()
+
+    def run() -> None:
+        while (task := tasks.get()) is not None:
+            task()  # Poll and discovery tasks report exceptions through result_queue.
+            del task
+
+    threading.Thread(target=run, name="AdbPilot-device-poll", daemon=True).start()
+    return tasks
+
+
 class AdbPilotGui(BaseTk):
     """Windows-friendly visual interface backed by the existing AdbClient."""
 
@@ -271,6 +284,7 @@ class AdbPilotGui(BaseTk):
             self._append_output("提示：安装 tkinterdnd2 后可将文件拖到路径输入框。\n")
         self.after(100, self._process_results)
         self.after(150, self._resolve_initial_adb_path)
+        self.poll_tasks = _start_poll_worker()
         self.after(500, self._poll_devices)
 
     def _configure_style(self) -> None:
@@ -1236,6 +1250,7 @@ class AdbPilotGui(BaseTk):
 
     def _close_app(self) -> None:
         self.mdns_stop.set()
+        self.poll_tasks.put(None)
         self.mdns_adapter.cancel_mdns_discovery()
         self._stop_macos_floating_window()
         if self.floating_window is not None and self.floating_window.winfo_exists():
@@ -1503,7 +1518,10 @@ class AdbPilotGui(BaseTk):
             except Exception as exc:  # noqa: BLE001 - report resolution errors on Tk thread.
                 self.result_queue.put(("err", label, exc, on_error))
 
-        threading.Thread(target=worker, daemon=True).start()
+        if label == "设备监听":
+            self.poll_tasks.put(worker)
+        else:
+            threading.Thread(target=worker, daemon=True).start()
 
     def _selected_serial(self) -> str | None:
         locked = self.locked_serial_var.get().strip()
@@ -1822,7 +1840,7 @@ class AdbPilotGui(BaseTk):
                     return
                 self._render_device_poll_result(payload)
 
-            threading.Thread(target=worker, daemon=True).start()
+            self.poll_tasks.put(worker)
 
         self._prepare_client_async(start, self._finish_device_poll, label="设备监听")
         self.after(self.DEVICE_POLL_INTERVAL_MS, self._poll_devices)

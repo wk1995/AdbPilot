@@ -13,6 +13,7 @@ from adbpilot.models import Device
 
 from adbpilot.gui import (
     AdbPilotGui,
+    _start_poll_worker,
     device_connection_summary,
     device_connection_type,
     device_display_name,
@@ -162,6 +163,7 @@ class GuiHelperTests(unittest.TestCase):
             client.adb_path = Path("/test/adb")
             client.timeout = 30
         gui = SimpleNamespace(
+            poll_tasks=_start_poll_worker(),
             adb_service_lock=threading.Lock(), client=client,
             mdns_recovery=MdnsRecoveryController(), mdns_adapter=Mock(),
             mdns_stop=threading.Event(), result_queue=queue.Queue(),
@@ -169,6 +171,7 @@ class GuiHelperTests(unittest.TestCase):
             adb_path_var=FakeVar("/test/adb"), timeout_var=FakeVar("30"),
             _int_value=lambda *_args, **_kwargs: 30, _remember_adb_path=Mock(),
         )
+        self.addCleanup(gui.poll_tasks.put, None)
         gui._client_settings = lambda: AdbPilotGui._client_settings(gui)
         gui._prepare_client_async = lambda *args, **kwargs: AdbPilotGui._prepare_client_async(gui, *args, **kwargs)
         return gui
@@ -335,6 +338,34 @@ class GuiHelperTests(unittest.TestCase):
             AdbPilotGui._restart_adb_server(gui, client)
         self.assertEqual(gui.mdns_recovery.state, MdnsRecoveryState.COOLDOWN)
 
+    def test_recurring_polls_reuse_worker_after_error_without_overlapping(self):
+        gui = self.make_mdns_gui(Mock())
+        gui.device_poll_running = False
+        gui.DEVICE_POLL_INTERVAL_MS = 3000
+        gui.after = Mock()
+        gui._poll_devices = Mock()
+        gui._finish_device_poll = lambda error: AdbPilotGui._finish_device_poll(gui, error)
+        gui._render_device_poll_result = lambda result: AdbPilotGui._finish_device_poll(gui)
+        workers = []
+
+        def read(_client):
+            workers.append(threading.current_thread())
+            if len(workers) == 1:
+                raise RuntimeError("transient error")
+            return [], None
+
+        gui._read_devices_and_recover = read
+        for expected in ("err", "ok", "ok"):
+            AdbPilotGui._poll_devices(gui)
+            AdbPilotGui._poll_devices(gui)
+            kind, _, payload, callback = gui.result_queue.get(timeout=2)
+            self.assertEqual(kind, expected)
+            callback(payload)
+        gui.poll_tasks.put(None)
+        workers[0].join(timeout=2)
+        self.assertFalse(workers[0].is_alive())
+        self.assertEqual(workers, [workers[0]] * 3)
+
     def test_poll_result_is_only_rendered_for_current_client(self):
         for replace_client in (False, True):
             with self.subTest(replace_client=replace_client):
@@ -451,12 +482,14 @@ class GuiHelperTests(unittest.TestCase):
 
     def test_close_cancels_discovery_before_destroying_gui(self):
         gui = SimpleNamespace(
+            poll_tasks=queue.SimpleQueue(),
             mdns_stop=threading.Event(), mdns_adapter=Mock(),
             _stop_macos_floating_window=Mock(), floating_window=None,
             destroy=Mock(),
         )
         gui.destroy.side_effect = lambda: self.assertTrue(gui.mdns_stop.is_set())
         AdbPilotGui._close_app(gui)
+        self.assertIsNone(gui.poll_tasks.get_nowait())
         gui.mdns_adapter.cancel_mdns_discovery.assert_called_once()
         gui.destroy.assert_called_once()
 
