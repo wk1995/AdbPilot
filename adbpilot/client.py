@@ -430,18 +430,20 @@ class AdbClient:
         target = self.require_serial(serial)
         return self.run(["shell", *command], serial=target, timeout=120).stdout
 
-    def connect(self, address: str) -> str:
+    def connect(self, address: str, *, record_failure: bool = True) -> str:
         normalized = normalize_adb_address(address, require_port=False)
         try:
             result = self.run(["connect", normalized])
         except AdbCommandError as exc:
-            self._record("connect", ok=False, address=normalized, message=str(exc), detail=exc.stderr)
+            if record_failure:
+                self._record("connect", ok=False, address=normalized, message=str(exc), detail=exc.stderr)
             raise
         output = result.stdout.strip()
         # adb can report connection failures on stdout with exit status 0.
         if not output.lower().startswith(("connected to ", "already connected to ")):
             message = output or result.stderr.strip() or "ADB 未返回连接成功信息"
-            self._record("connect", ok=False, address=normalized, message=message, detail=result.stderr)
+            if record_failure:
+                self._record("connect", ok=False, address=normalized, message=message, detail=result.stderr)
             raise AdbConnectionError(
                 message,
                 result.returncode,
@@ -786,6 +788,7 @@ class AdbClient:
             return valid
 
         pair_address: str | None = None
+        pair_result: WirelessPairingResult | None = None
         paired_guid = ""
         discovered: list[str] = []
         collect_until: float | None = None
@@ -827,13 +830,15 @@ class AdbClient:
                     pairing_candidates = [service["address"] for service in adb_candidates]
                 else:
                     pairing_candidates = bonjour(service_name, "_adb-tls-pairing._tcp")
+                pairing_candidates = list(dict.fromkeys(pairing_candidates))
                 for candidate in pairing_candidates:
                     check_cancelled()
                     report("扫码配对：已发现手机，正在配对")
                     try:
-                        result = self.pair(candidate, password, wait_for_device_seconds=2, allow_qr_secret=True)
-                    except AdbPairingError:
-                        if candidate != pairing_candidates[-1]:
+                        pair_result = self.pair(candidate, password, wait_for_device_seconds=2, allow_qr_secret=True)
+                    except AdbPairingError as exc:
+                        if (getattr(exc, "category", "") != "pair_rejected"
+                                and candidate != pairing_candidates[-1]):
                             report("扫码配对：该配对地址不可用，尝试下一个地址")
                             continue
                         report("扫码配对：退出扫码匹配状态（异常）")
@@ -844,12 +849,12 @@ class AdbClient:
                     check_cancelled()
                     pair_address = candidate
                     break
-                if pair_address:
-                    if not result.paired:
-                        raise DeviceSelectionError(result.next_action)
-                    if result.connected:
+                if pair_address and pair_result is not None:
+                    if not pair_result.paired:
+                        raise DeviceSelectionError(pair_result.next_action)
+                    if pair_result.connected:
                         return connected()
-                    paired_guid = result.paired_guid
+                    paired_guid = pair_result.paired_guid
                     report("扫码配对：配对成功，正在等待手机上线")
                     deadline = min(deadline, time.monotonic() + 45)
                     next_lookup = time.monotonic()
@@ -929,7 +934,10 @@ class AdbClient:
             check_cancelled()
             report(f"扫码配对：正在连接 {address}")
             try:
-                connect_output = self.connect(address)
+                if single_target and len(discovered) > 1:
+                    connect_output = self.connect(address, record_failure=False)
+                else:
+                    connect_output = self.connect(address)
             except AdbCommandError as exc:
                 check_cancelled()
                 failures.append(f"{address}: {exc}")
@@ -1515,7 +1523,10 @@ def classify_pair_output(returncode: int, stdout: str, stderr: str) -> str:
 
 def classify_pair_failure(stdout: str, stderr: str) -> str:
     text = f"{stdout}\n{stderr}".lower()
-    if any(token in text for token in ("timeout", "timed out", "connection refused", "unreachable", "no route")):
+    if any(token in text for token in (
+        "timeout", "timed out", "connection refused", "unreachable", "no route",
+        "unable to start pairing client", "connection reset", "failed to connect",
+    )):
         return "pair_unreachable"
     if any(token in text for token in ("failed", "incorrect", "wrong", "rejected", "denied", "invalid")):
         return "pair_rejected"

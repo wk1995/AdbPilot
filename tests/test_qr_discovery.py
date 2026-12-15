@@ -166,11 +166,6 @@ class QrDiscoveryTests(unittest.TestCase):
         self.assertEqual(self.client.restart_current_server.call_count, 2)
         self.client.connect.assert_not_called()
 
-    def test_conflict_connect_instance_is_tried_before_stale_exact_instance(self):
-        self.client.mdns_services.return_value = PAIR + TARGET + TARGET_CONFLICT
-        self.scan()
-        self.client.connect.assert_called_once_with("192.0.2.8:33961")
-
     def test_pairing_retries_next_candidate_when_first_address_is_unreachable(self):
         self.client.mdns_services.return_value = PAIR + PAIR_CONFLICT + TARGET
         self.client.pair = Mock(side_effect=[
@@ -184,6 +179,24 @@ class QrDiscoveryTests(unittest.TestCase):
         ])
         self.assertIn("尝试下一个地址", str(self.progress))
         self.client.connect.assert_called_once_with("192.0.2.8:38000")
+
+    def test_rejected_pair_does_not_retry_other_pairing_candidate(self):
+        self.client.mdns_services.return_value = PAIR + PAIR_CONFLICT + TARGET
+        self.client.pair = Mock(side_effect=AdbPairingError(
+            "rejected", 1, "", "", category="pair_rejected",
+        ))
+        with self.assertRaises(AdbPairingError):
+            self.scan()
+        self.client.pair.assert_called_once_with(
+            "192.0.2.8:37100", "private-password",
+            wait_for_device_seconds=2, allow_qr_secret=True,
+        )
+        self.client.connect.assert_not_called()
+
+    def test_conflict_connect_instance_is_tried_before_stale_exact_instance(self):
+        self.client.mdns_services.return_value = PAIR + TARGET + TARGET_CONFLICT
+        self.scan()
+        self.client.connect.assert_called_once_with("192.0.2.8:33961", record_failure=False)
 
     def test_unicast_mdns_fallback_works_when_adb_cannot_see_wireless_services(self):
         self.client.platform_adapter.system = "windows"
@@ -202,7 +215,7 @@ class QrDiscoveryTests(unittest.TestCase):
             ["192.0.2.8:33961", "192.0.2.8:33343"],
         ])
         result = self.scan()
-        self.client.connect.assert_called_once_with("192.0.2.8:33961")
+        self.client.connect.assert_called_once_with("192.0.2.8:33961", record_failure=False)
         self.assertIn("192.0.2.8:33961: connected", result)
         self.assertNotIn("部分设备连接失败", result)
 
@@ -215,8 +228,8 @@ class QrDiscoveryTests(unittest.TestCase):
         self.client.connect = Mock(side_effect=[AdbCommandError("refused", 1, "", ""), "connected"])
         result = self.scan()
         self.assertEqual(self.client.connect.call_args_list, [
-            call("192.0.2.8:33961"),
-            call("192.0.2.8:33343"),
+            call("192.0.2.8:33961", record_failure=False),
+            call("192.0.2.8:33343", record_failure=False),
         ])
         self.assertIn("192.0.2.8:33343: connected", result)
         self.assertNotIn("部分设备连接失败", result)
