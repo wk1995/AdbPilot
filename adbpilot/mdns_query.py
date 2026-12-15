@@ -120,10 +120,16 @@ def _build_query(name: str, qtype: int, ident: int) -> bytes:
     return header + question
 
 
-def _resolved_address(services: dict[str, int], addresses: dict[str, set[str]]) -> str | None:
-    pairs: set[tuple[str, int]] = set()
-    for host, port in services.items():
-        for text in addresses.get(host, ()):
+def _resolved_addresses(
+    services: dict[str, tuple[str, int, int]], addresses: dict[str, set[str]],
+) -> list[str]:
+    result: list[str] = []
+    # A higher Android conflict suffix is newer, so try it before older instances.
+    ordered = sorted(services.items(), key=lambda item: (
+        -item[1][2] if item[1][2] > 0 else 0, item[1][0], item[1][1],
+    ))
+    for _instance, (host, port, _order) in ordered:
+        for text in sorted(addresses.get(host, ())):
             try:
                 address = ipaddress.IPv4Address(text)
             except ValueError:
@@ -131,11 +137,22 @@ def _resolved_address(services: dict[str, int], addresses: dict[str, set[str]]) 
             if (address.is_loopback or address.is_unspecified or address.is_multicast
                     or address.is_link_local or address.is_reserved):
                 continue
-            pairs.add((str(address), port))
-    if len(pairs) != 1:
-        return None
-    host, port = pairs.pop()
-    return f"{host}:{port}"
+            value = f"{address}:{port}"
+            if value not in result:
+                result.append(value)
+    return result
+
+
+def _conflict_order(record_name: str, instance_name: str, service_type: str) -> int | None:
+    """Return 0 for the exact instance, Android's suffix number, or None."""
+    instance = _normalize_name(instance_name)
+    suffix = "." + _normalize_name(f"{service_type}.local")
+    if record_name == instance + suffix:
+        return 0
+    match = re.fullmatch(re.escape(instance) + r"\s*\((\d+)\)" + re.escape(suffix), record_name)
+    if match and int(match.group(1)) >= 2:
+        return int(match.group(1))
+    return None
 
 
 def _candidate_ipv4_addresses() -> list[str]:
@@ -215,7 +232,7 @@ def _open_interface_sockets(
     return [sock]
 
 
-def resolve_service_instance(
+def resolve_service_instances(
     instance_name: str,
     service_type: str,
     *,
@@ -224,29 +241,32 @@ def resolve_service_instance(
     socket_factory: Callable[..., socket.socket] | None = None,
     interfaces: list[str] | None = None,
     select_func: Callable[..., tuple[list[socket.socket], list, list]] | None = None,
-) -> str | None:
-    """Resolve one exact mDNS instance to an IPv4 `host:port` address."""
+) -> list[str]:
+    """Resolve the instance and its Android conflict variants to IPv4 addresses."""
     if (service_type not in TLS_SERVICE_TYPES or not INSTANCE_NAME.fullmatch(instance_name)
             or cancelled()):
-        return None
+        return []
     factory = socket_factory or socket.socket
     candidates = interfaces if interfaces is not None else _candidate_ipv4_addresses()
     sockets = _open_interface_sockets(factory, candidates)
     if not sockets:
-        return None
+        return []
     selector = select_func or select.select
     try:
         deadline = time.monotonic() + max(0.1, min(timeout, 5))
+        service_domain = _normalize_name(f"{service_type}.local")
         target = _normalize_name(f"{instance_name}.{service_type}.local")
+        pending_instances: set[str] = set()
         pending_hosts: set[str] = set()
-        services: dict[str, int] = {}
+        services: dict[str, tuple[str, int, int]] = {}
         addresses: dict[str, set[str]] = {}
         next_send = 0.0
         ident = 0x4D44
 
         def send_queries() -> None:
             nonlocal ident
-            queries = [(f"{service_type}.local", 12), (target, 33)]
+            queries = [(service_domain, 12)]
+            queries.extend((instance, 33) for instance in {target, *pending_instances})
             queries.extend((host, 1) for host in pending_hosts)
             for sock in list(sockets):
                 for qname, qtype in queries:
@@ -258,7 +278,7 @@ def resolve_service_instance(
 
         while time.monotonic() < deadline:
             if cancelled():
-                return None
+                return []
             now = time.monotonic()
             if now >= next_send:
                 send_queries()
@@ -278,20 +298,41 @@ def resolve_service_instance(
                 except OSError:
                     continue
                 for record in parse_mdns_records(data):
-                    if record.kind == "SRV" and record.name == target:
+                    if record.kind == "PTR" and record.name == service_domain:
+                        if _conflict_order(str(record.value), instance_name, service_type) is not None:
+                            pending_instances.add(str(record.value))
+                    elif record.kind == "SRV":
+                        order = _conflict_order(record.name, instance_name, service_type)
+                        if order is None:
+                            continue
                         host, port = record.value  # type: ignore[misc]
                         if host and 1 <= int(port) <= 65535:
-                            services[str(host)] = int(port)
+                            services[record.name] = (str(host), int(port), order)
                             pending_hosts.add(str(host))
                     elif record.kind in {"A", "AAAA"}:
                         addresses.setdefault(record.name, set()).add(str(record.value))
-                found = _resolved_address(services, addresses)
-                if found:
-                    return found
-        return _resolved_address(services, addresses)
+        return _resolved_addresses(services, addresses)
     finally:
         for sock in sockets:
             try:
                 sock.close()
             except OSError:
                 pass
+
+
+def resolve_service_instance(
+    instance_name: str,
+    service_type: str,
+    *,
+    timeout: float = 1.2,
+    cancelled: Callable[[], bool] = lambda: False,
+    socket_factory: Callable[..., socket.socket] | None = None,
+    interfaces: list[str] | None = None,
+    select_func: Callable[..., tuple[list[socket.socket], list, list]] | None = None,
+) -> str | None:
+    """Compatibility wrapper returning the first resolved address."""
+    addresses = resolve_service_instances(
+        instance_name, service_type, timeout=timeout, cancelled=cancelled,
+        socket_factory=socket_factory, interfaces=interfaces, select_func=select_func,
+    )
+    return addresses[0] if addresses else None

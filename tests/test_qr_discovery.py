@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 from adbpilot.client import AdbClient
-from adbpilot.errors import AdbPairingError, DeviceSelectionError
+from adbpilot.errors import AdbCommandError, AdbPairingError, DeviceSelectionError
 from adbpilot.models import AdbWifiCapabilities, CommandResult, Device
 from adbpilot.platform_adapter import PlatformAdapter
 
@@ -165,6 +165,21 @@ class QrDiscoveryTests(unittest.TestCase):
         for secret in ("studio-test", "private-password", "adb-target"):
             self.assertNotIn(secret, str(self.progress))
 
+    def test_conflict_suffixed_connect_instances_are_all_tried(self):
+        self.client.platform_adapter.system = "windows"
+        self.client.platform_adapter.resolve_qr_services = Mock(side_effect=[
+            ["192.0.2.8:37000"],
+            ["192.0.2.8:33961", "192.0.2.8:33343"],
+        ])
+        self.client.connect = Mock(side_effect=[AdbCommandError("refused", 1, "", ""), "connected"])
+        result = self.scan()
+        self.assertEqual(self.client.connect.call_args_list, [
+            call("192.0.2.8:33961"),
+            call("192.0.2.8:33343"),
+        ])
+        self.assertIn("192.0.2.8:33343: connected", result)
+        self.assertIn("部分设备连接失败", result)
+
 
 class BonjourResolverTests(unittest.TestCase):
     lookup = ("11:12:11.442 studio-test._adb-tls-pairing._tcp.local. can be reached at "
@@ -175,7 +190,7 @@ class BonjourResolverTests(unittest.TestCase):
         self.adapter = PlatformAdapter()
         self.adapter.system = "darwin"
         self.adapter._dns_sd = Mock()
-        self.adapter._resolve_qr_service_unicast = Mock(return_value=None)
+        self.adapter._resolve_qr_services_unicast = Mock(return_value=[])
 
     def resolve(self):
         return self.adapter.resolve_qr_service("studio-test", "_adb-tls-pairing._tcp", cancelled=lambda: False)
@@ -201,13 +216,17 @@ class BonjourResolverTests(unittest.TestCase):
 
     def test_unsupported_bonjour_platform_uses_unicast_mdns_fallback(self):
         self.adapter.system = "windows"
-        self.adapter._resolve_qr_service_unicast.return_value = "192.0.2.8:37000"
+        self.adapter._resolve_qr_services_unicast.return_value = ["192.0.2.8:37000", "192.0.2.8:33961"]
+        self.assertEqual(
+            self.adapter.resolve_qr_services("studio-test", "_adb-tls-pairing._tcp", cancelled=lambda: False),
+            ["192.0.2.8:37000", "192.0.2.8:33961"],
+        )
         self.assertEqual(self.resolve(), "192.0.2.8:37000")
         self.adapter._dns_sd.assert_not_called()
-        self.adapter._resolve_qr_service_unicast.assert_called_once()
+        self.assertEqual(self.adapter._resolve_qr_services_unicast.call_count, 2)
 
     def test_darwin_uses_unicast_fallback_when_dns_sd_returns_nothing(self):
         self.adapter._dns_sd.return_value = [""]
-        self.adapter._resolve_qr_service_unicast.return_value = "192.0.2.8:37000"
+        self.adapter._resolve_qr_services_unicast.return_value = ["192.0.2.8:37000"]
         self.assertEqual(self.resolve(), "192.0.2.8:37000")
-        self.adapter._resolve_qr_service_unicast.assert_called_once()
+        self.adapter._resolve_qr_services_unicast.assert_called_once()

@@ -16,7 +16,7 @@ from typing import Callable
 
 from .errors import AdbNotFoundError
 from .mdns import SystemMdnsDiscovery, TLS_SERVICE_TYPES, parse_dns_sd_services
-from .mdns_query import resolve_service_instance
+from .mdns_query import resolve_service_instances
 
 
 class PlatformAdapter:
@@ -62,14 +62,23 @@ class PlatformAdapter:
         self, name: str, service_type: str, *, cancelled: Callable[[], bool],
     ) -> str | None:
         """Resolve only the QR instance or paired GUID, never an arbitrary nearby phone."""
+        addresses = self.resolve_qr_services(name, service_type, cancelled=cancelled)
+        return addresses[0] if addresses else None
+
+    def resolve_qr_services(
+        self, name: str, service_type: str, *, cancelled: Callable[[], bool],
+    ) -> list[str]:
+        """Resolve every active address for the exact instance and conflict variants."""
         if (service_type not in TLS_SERVICE_TYPES
                 or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}", name) or cancelled()):
-            return None
+            return []
         if self.system == "darwin":
             address = self._resolve_with_dns_sd(name, service_type, cancelled=cancelled)
-            if address or cancelled():
-                return address
-        return self._resolve_qr_service_unicast(name, service_type, cancelled=cancelled)
+            if address:
+                return [address]
+            if cancelled():
+                return []
+        return self._resolve_qr_services_unicast(name, service_type, cancelled=cancelled)
 
     def _resolve_with_dns_sd(
         self, name: str, service_type: str, *, cancelled: Callable[[], bool],
@@ -111,13 +120,13 @@ class PlatformAdapter:
         addresses = {f"{ip}:{port}" for _, ip in active}
         return addresses.pop() if len(addresses) == 1 else None
 
-    def _resolve_qr_service_unicast(
+    def _resolve_qr_services_unicast(
         self, name: str, service_type: str, *, cancelled: Callable[[], bool],
-    ) -> str | None:
+    ) -> list[str]:
         """Fallback for hosts whose firewall drops inbound multicast for adb."""
         if self._mdns_closed:
-            return None
-        return resolve_service_instance(name, service_type, cancelled=cancelled)
+            return []
+        return resolve_service_instances(name, service_type, cancelled=cancelled)
 
     def _dns_sd(self, queries: list[list[str]], timeout: float) -> list[str] | None:
         """Run streaming Bonjour queries with a shared deadline and shutdown handling."""

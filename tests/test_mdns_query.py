@@ -8,7 +8,9 @@ from unittest.mock import Mock, patch
 
 from adbpilot.mdns_query import (
     MdnsRecord,
+    _conflict_order,
     _encode_name,
+    _resolved_addresses,
     parse_mdns_records,
     resolve_service_instance,
 )
@@ -107,6 +109,20 @@ class MdnsQueryTests(unittest.TestCase):
             "studio-test", "_adb-tls-pairing._tcp", cancelled=lambda: True, socket_factory=factory,
         ))
         factory.assert_not_called()
+
+    def test_conflict_suffix_instances_are_preferred_newest_first(self):
+        self.assertEqual(_conflict_order("studio-test._adb-tls-pairing._tcp.local", "studio-test", "_adb-tls-pairing._tcp"), 0)
+        self.assertEqual(_conflict_order("studio-test (2)._adb-tls-pairing._tcp.local", "studio-test", "_adb-tls-pairing._tcp"), 2)
+        self.assertIsNone(_conflict_order("studio-test (1)._adb-tls-pairing._tcp.local", "studio-test", "_adb-tls-pairing._tcp"))
+        self.assertIsNone(_conflict_order("studio-other._adb-tls-pairing._tcp.local", "studio-test", "_adb-tls-pairing._tcp"))
+        services = {
+            "studio-test._adb-tls-connect._tcp.local": ("phone.local", 33343, 0),
+            "studio-test (2)._adb-tls-connect._tcp.local": ("phone.local", 33961, 2),
+        }
+        self.assertEqual(
+            _resolved_addresses(services, {"phone.local": {"192.0.2.8"}}),
+            ["192.0.2.8:33961", "192.0.2.8:33343"],
+        )
 
     def test_ignores_unrelated_instances_and_missing_records(self):
         packet, _ = mdns_response()

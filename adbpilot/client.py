@@ -763,20 +763,27 @@ class AdbClient:
         empty_since: float | None = None
         restarts = 0
 
-        def bonjour(name: str, kind: str) -> str | None:
+        def bonjour(name: str, kind: str) -> list[str]:
             nonlocal next_lookup
             if time.monotonic() < next_lookup:
-                return None
+                return []
             next_lookup = time.monotonic() + 3
-            address = resolver.resolve_qr_service(name, kind, cancelled=is_cancelled)
+            addresses: object = None
+            resolver_many = getattr(resolver, "resolve_qr_services", None)
+            if callable(resolver_many):
+                addresses = resolver_many(name, kind, cancelled=is_cancelled)
+            if not isinstance(addresses, (list, tuple)):
+                address = resolver.resolve_qr_service(name, kind, cancelled=is_cancelled)
+                addresses = [address] if isinstance(address, str) else []
             check_cancelled()
-            if not isinstance(address, str) or ":" not in address:
-                return None
+            valid = [address for address in addresses if isinstance(address, str) and ":" in address]
+            if not valid:
+                return []
             stage = "配对" if kind == "_adb-tls-pairing._tcp" else "连接"
             message = f"ADB 未发现目标，已通过 Bonjour/mDNS 找到{stage}服务。"
             self._record("qr-discovery", ok=True, message=message)
             report(message)
-            return address
+            return valid
 
         pair_address: str | None = None
         paired_guid = ""
@@ -809,7 +816,8 @@ class AdbClient:
                     if pairing["name"].strip() != service_name:
                         report("扫码配对：检测到手机配对服务名带冲突后缀，正在直接尝试配对。")
                 else:
-                    pair_address = bonjour(service_name, "_adb-tls-pairing._tcp")
+                    pair_candidates = bonjour(service_name, "_adb-tls-pairing._tcp")
+                    pair_address = pair_candidates[0] if pair_candidates else None
                 if pair_address:
                     check_cancelled()
                     report("扫码配对：已发现手机，正在配对")
@@ -838,9 +846,13 @@ class AdbClient:
                 if appeared:
                     return connected()
                 target = find_mdns_service(services, name=paired_guid, service_type="_adb-tls-connect._tcp")
-                address = target["address"] if target else bonjour(paired_guid, "_adb-tls-connect._tcp")
-                if address and address != pair_address:
-                    discovered.append(address)
+                addresses = [target["address"]] if target else bonjour(paired_guid, "_adb-tls-connect._tcp")
+                new_addresses = [
+                    address for address in addresses
+                    if address != pair_address and address not in discovered
+                ]
+                if new_addresses:
+                    discovered.extend(new_addresses)
                     break
             else:
                 # With no GUID, accept a pre-existing port only for the host just paired.
