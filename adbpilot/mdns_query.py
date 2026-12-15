@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import select
 import socket
 import struct
 import time
@@ -137,6 +138,83 @@ def _resolved_address(services: dict[str, int], addresses: dict[str, set[str]]) 
     return f"{host}:{port}"
 
 
+def _candidate_ipv4_addresses() -> list[str]:
+    """Local IPv4 interfaces that can carry an mDNS query, default route first."""
+    addresses: list[str] = []
+
+    def add(text: str) -> None:
+        try:
+            address = ipaddress.IPv4Address(text)
+        except ValueError:
+            return
+        if (address.is_loopback or address.is_unspecified or address.is_multicast
+                or address.is_link_local):
+            return
+        value = str(address)
+        if value not in addresses:
+            addresses.append(value)
+
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET, socket.SOCK_DGRAM):
+            add(info[4][0])
+    except OSError:
+        pass
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            # UDP connect performs route selection without sending any packet.
+            probe.connect(("8.8.8.8", 80))
+            add(probe.getsockname()[0])
+        finally:
+            probe.close()
+    except OSError:
+        pass
+    return addresses
+
+
+def _open_interface_sockets(
+    socket_factory: Callable[..., socket.socket], interfaces: list[str],
+) -> list[socket.socket]:
+    sockets: list[socket.socket] = []
+    for address in interfaces:
+        try:
+            sock = socket_factory(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        except OSError:
+            continue
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(address))
+            sock.bind((address, 5353))
+        except OSError:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            continue
+        sockets.append(sock)
+    if sockets:
+        return sockets
+    try:
+        sock = socket_factory(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    except OSError:
+        return []
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+        try:
+            sock.bind(("", 5353))
+        except OSError:
+            sock.bind(("", 0))
+    except OSError:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        return []
+    return [sock]
+
+
 def resolve_service_instance(
     instance_name: str,
     service_type: str,
@@ -144,30 +222,20 @@ def resolve_service_instance(
     timeout: float = 1.2,
     cancelled: Callable[[], bool] = lambda: False,
     socket_factory: Callable[..., socket.socket] | None = None,
+    interfaces: list[str] | None = None,
+    select_func: Callable[..., tuple[list[socket.socket], list, list]] | None = None,
 ) -> str | None:
     """Resolve one exact mDNS instance to an IPv4 `host:port` address."""
     if (service_type not in TLS_SERVICE_TYPES or not INSTANCE_NAME.fullmatch(instance_name)
             or cancelled()):
         return None
     factory = socket_factory or socket.socket
-    try:
-        sock = factory(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-    except OSError:
+    candidates = interfaces if interfaces is not None else _candidate_ipv4_addresses()
+    sockets = _open_interface_sockets(factory, candidates)
+    if not sockets:
         return None
+    selector = select_func or select.select
     try:
-        try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
-        except OSError:
-            pass
-        try:
-            sock.bind(("", 5353))
-        except OSError:
-            try:
-                sock.bind(("", 0))
-            except OSError:
-                return None
-
         deadline = time.monotonic() + max(0.1, min(timeout, 5))
         target = _normalize_name(f"{instance_name}.{service_type}.local")
         pending_hosts: set[str] = set()
@@ -180,47 +248,50 @@ def resolve_service_instance(
             nonlocal ident
             queries = [(f"{service_type}.local", 12), (target, 33)]
             queries.extend((host, 1) for host in pending_hosts)
-            for qname, qtype in queries:
-                sock.sendto(_build_query(qname, qtype, ident), MDNS_MULTICAST)
-                ident = (ident + 1) & 0xFFFF
+            for sock in list(sockets):
+                for qname, qtype in queries:
+                    try:
+                        sock.sendto(_build_query(qname, qtype, ident), MDNS_MULTICAST)
+                    except OSError:
+                        continue
+                    ident = (ident + 1) & 0xFFFF
 
         while time.monotonic() < deadline:
             if cancelled():
                 return None
             now = time.monotonic()
             if now >= next_send:
-                try:
-                    send_queries()
-                except OSError:
-                    return None
+                send_queries()
                 next_send = now + max(0.25, max(0.1, min(timeout, 5)) / 3)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             try:
-                sock.settimeout(min(0.2, max(remaining, 0.01)))
-            except OSError:
-                pass
-            try:
-                data, _address = sock.recvfrom(65535)
-            except socket.timeout:
-                continue
-            except OSError:
-                return None
-            for record in parse_mdns_records(data):
-                if record.kind == "SRV" and record.name == target:
-                    host, port = record.value  # type: ignore[misc]
-                    if host and 1 <= int(port) <= 65535:
-                        services[str(host)] = int(port)
-                        pending_hosts.add(str(host))
-                elif record.kind in {"A", "AAAA"}:
-                    addresses.setdefault(record.name, set()).add(str(record.value))
-            found = _resolved_address(services, addresses)
-            if found:
-                return found
+                readable, _, _ = selector(list(sockets), [], [], min(0.2, max(remaining, 0.01)))
+            except (OSError, ValueError):
+                readable = list(sockets)
+            for sock in readable:
+                try:
+                    data, _address = sock.recvfrom(65535)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    continue
+                for record in parse_mdns_records(data):
+                    if record.kind == "SRV" and record.name == target:
+                        host, port = record.value  # type: ignore[misc]
+                        if host and 1 <= int(port) <= 65535:
+                            services[str(host)] = int(port)
+                            pending_hosts.add(str(host))
+                    elif record.kind in {"A", "AAAA"}:
+                        addresses.setdefault(record.name, set()).add(str(record.value))
+                found = _resolved_address(services, addresses)
+                if found:
+                    return found
         return _resolved_address(services, addresses)
     finally:
-        try:
-            sock.close()
-        except OSError:
-            pass
+        for sock in sockets:
+            try:
+                sock.close()
+            except OSError:
+                pass

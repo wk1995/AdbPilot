@@ -78,11 +78,19 @@ class MdnsQueryTests(unittest.TestCase):
     def test_resolves_instance_with_unicast_response_queries(self):
         packet, _ = mdns_response()
         fake = FakeSocket([packet])
+
+        def ready(readers, _writers, _errors, _timeout):
+            return ([socket for socket in readers if socket.packets], [], [])
+
         with patch("adbpilot.mdns_query.time.monotonic", side_effect=itertools.count(0, 0.1)):
             address = resolve_service_instance(
-                "studio-test", "_adb-tls-pairing._tcp", socket_factory=lambda *args: fake,
+                "studio-test", "_adb-tls-pairing._tcp",
+                socket_factory=lambda *args: fake,
+                interfaces=["192.0.2.8"],
+                select_func=ready,
             )
         self.assertEqual(address, "192.0.2.8:37000")
+        self.assertEqual(fake.bound, ("192.0.2.8", 5353))
         self.assertTrue(fake.closed)
         self.assertGreaterEqual(len(fake.sent), 2)
         for data, target in fake.sent:
@@ -109,10 +117,15 @@ class MdnsQueryTests(unittest.TestCase):
             clock[0] += 0.05
             return clock[0]
 
+        def ready(readers, _writers, _errors, _timeout):
+            return ([socket for socket in readers if socket.packets], [], [])
+
         with patch("adbpilot.mdns_query.time.monotonic", side_effect=now):
             address = resolve_service_instance(
                 "studio-other", "_adb-tls-pairing._tcp", timeout=0.3,
                 socket_factory=lambda *args: fake,
+                interfaces=["192.0.2.8"],
+                select_func=ready,
             )
         self.assertIsNone(address)
         self.assertTrue(fake.packets == [])
