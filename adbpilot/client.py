@@ -798,35 +798,53 @@ class AdbClient:
                     empty_since = time.monotonic()
                 elif (restarts < QR_DISCOVERY_MAX_RESTARTS
                       and time.monotonic() - empty_since >= QR_DISCOVERY_REFRESH_SECONDS):
-                    restarts += 1
-                    report("扫码配对：ADB 未发现无线调试服务，正在重启 ADB Server 刷新发现…")
-                    self._record("qr-discovery", ok=True, message="ADB 未发现扫码服务，自动重启 ADB Server")
                     try:
-                        self.restart_current_server()
-                    except (AdbCommandError, OSError, subprocess.SubprocessError) as exc:
-                        report(f"扫码配对：重启 ADB Server 失败：{exc}")
+                        active_devices = self.devices(deduplicate=False)
+                    except (AdbCommandError, OSError, subprocess.SubprocessError):
+                        active_devices = []
+                    if active_devices:
+                        restarts = QR_DISCOVERY_MAX_RESTARTS
+                        report("扫码配对：已有其他设备连接，跳过自动重启 ADB；必要时可点击“重启 ADB 并重新检测”。")
                     else:
-                        next_lookup = 0
+                        restarts += 1
+                        report("扫码配对：ADB 未发现无线调试服务，正在重启 ADB Server 刷新发现…")
+                        self._record("qr-discovery", ok=True, message="ADB 未发现扫码服务，自动重启 ADB Server")
+                        try:
+                            self.restart_current_server()
+                        except (AdbCommandError, OSError, subprocess.SubprocessError) as exc:
+                            report(f"扫码配对：重启 ADB Server 失败：{exc}")
+                        else:
+                            next_lookup = 0
                     empty_since = time.monotonic()
                     continue
             if not pair_address:
-                pairing = find_qr_pairing_service(services, service_name)
-                if pairing:
-                    pair_address = pairing["address"]
-                    if pairing["name"].strip() != service_name:
+                adb_candidates = find_qr_service_candidates(
+                    services, name=service_name, service_type="adb-tls-pairing._tcp",
+                )
+                if adb_candidates:
+                    if adb_candidates[0]["name"].strip() != service_name:
                         report("扫码配对：检测到手机配对服务名带冲突后缀，正在直接尝试配对。")
+                    pairing_candidates = [service["address"] for service in adb_candidates]
                 else:
-                    pair_candidates = bonjour(service_name, "_adb-tls-pairing._tcp")
-                    pair_address = pair_candidates[0] if pair_candidates else None
-                if pair_address:
+                    pairing_candidates = bonjour(service_name, "_adb-tls-pairing._tcp")
+                for candidate in pairing_candidates:
                     check_cancelled()
                     report("扫码配对：已发现手机，正在配对")
                     try:
-                        result = self.pair(pair_address, password, wait_for_device_seconds=2, allow_qr_secret=True)
+                        result = self.pair(candidate, password, wait_for_device_seconds=2, allow_qr_secret=True)
+                    except AdbPairingError:
+                        if candidate != pairing_candidates[-1]:
+                            report("扫码配对：该配对地址不可用，尝试下一个地址")
+                            continue
+                        report("扫码配对：退出扫码匹配状态（异常）")
+                        raise
                     except Exception:
                         report("扫码配对：退出扫码匹配状态（异常）")
                         raise
                     check_cancelled()
+                    pair_address = candidate
+                    break
+                if pair_address:
                     if not result.paired:
                         raise DeviceSelectionError(result.next_action)
                     if result.connected:
@@ -845,8 +863,14 @@ class AdbClient:
                 check_cancelled()
                 if appeared:
                     return connected()
-                target = find_mdns_service(services, name=paired_guid, service_type="_adb-tls-connect._tcp")
-                addresses = [target["address"]] if target else bonjour(paired_guid, "_adb-tls-connect._tcp")
+                resolved = bonjour(paired_guid, "_adb-tls-connect._tcp")
+                adb_services = find_qr_service_candidates(
+                    services, name=paired_guid, service_type="adb-tls-connect._tcp",
+                )
+                addresses: list[str] = []
+                for address in [*resolved, *(service["address"] for service in adb_services)]:
+                    if address not in addresses:
+                        addresses.append(address)
                 new_addresses = [
                     address for address in addresses
                     if address != pair_address and address not in discovered
@@ -1268,22 +1292,30 @@ def find_mdns_service(
     return None
 
 
-def find_qr_pairing_service(
+def find_qr_service_candidates(
     services: list[dict[str, str]],
-    service_name: str,
-) -> dict[str, str] | None:
-    """Find our QR pairing instance, including Android's mDNS conflict suffix."""
-    exact = find_mdns_service(services, name=service_name, service_type="adb-tls-pairing._tcp")
-    if exact is not None:
-        return exact
-    conflict = re.compile(rf"{re.escape(service_name)}\s*\((\d+)\)$")
-    for service in services:
-        if not is_mdns_service_type(service.get("type", ""), "adb-tls-pairing._tcp"):
+    *,
+    name: str,
+    service_type: str,
+) -> list[dict[str, str]]:
+    """Find exact and conflict-suffixed instances, newest conflict suffix first."""
+    normalized_service_type = normalize_mdns_service_type(service_type)
+    conflict = re.compile(rf"{re.escape(name)}\s*\((\d+)\)$")
+    matched: list[tuple[int, int, dict[str, str]]] = []
+    for index, service in enumerate(services):
+        if normalize_mdns_service_type(service.get("type", "")) != normalized_service_type:
             continue
-        match = conflict.fullmatch(service.get("name", "").strip())
-        if match and int(match.group(1)) >= 2:
-            return service
-    return None
+        service_name = service.get("name", "").strip()
+        if service_name == name:
+            order = 0
+        else:
+            match = conflict.fullmatch(service_name)
+            if not match or int(match.group(1)) < 2:
+                continue
+            order = int(match.group(1))
+        matched.append((-order if order > 0 else 0, index, service))
+    matched.sort(key=lambda item: (item[0], item[1]))
+    return [service for _, _, service in matched]
 
 
 def normalize_mdns_service_type(service_type: str) -> str:

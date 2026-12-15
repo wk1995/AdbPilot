@@ -2160,7 +2160,7 @@ class AdbPilotGui(BaseTk):
             child.destroy()
         mosaic = qr_pairing_mosaic()
         ttk.Label(content, text=mosaic, font=mono_font(11), justify=tk.CENTER).pack(pady=(12, 8))
-        ttk.Label(content, text="二维码已失效，请重新生成。", style="Muted.TLabel", wraplength=320, justify=tk.CENTER).pack(pady=(0, 8))
+        ttk.Label(content, text=message, style="Muted.TLabel", wraplength=320, justify=tk.CENTER).pack(pady=(0, 8))
         button = getattr(self, "qr_pair_restart_button", None)
         if button is not None and button.winfo_exists():
             button.pack(side=tk.RIGHT, padx=(0, 8))

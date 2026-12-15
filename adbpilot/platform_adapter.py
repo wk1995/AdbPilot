@@ -72,13 +72,15 @@ class PlatformAdapter:
         if (service_type not in TLS_SERVICE_TYPES
                 or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}", name) or cancelled()):
             return []
+        dns_sd_address = ""
         if self.system == "darwin":
-            address = self._resolve_with_dns_sd(name, service_type, cancelled=cancelled)
-            if address:
-                return [address]
+            dns_sd_address = self._resolve_with_dns_sd(name, service_type, cancelled=cancelled) or ""
             if cancelled():
-                return []
-        return self._resolve_qr_services_unicast(name, service_type, cancelled=cancelled)
+                return [dns_sd_address] if dns_sd_address else []
+        merged = list(self._resolve_qr_services_unicast(name, service_type, cancelled=cancelled))
+        if dns_sd_address and dns_sd_address not in merged:
+            merged.append(dns_sd_address)
+        return merged
 
     def _resolve_with_dns_sd(
         self, name: str, service_type: str, *, cancelled: Callable[[], bool],

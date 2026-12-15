@@ -16,7 +16,7 @@ from adbpilot.mdns_query import (
 )
 
 
-def mdns_response() -> tuple[bytes, dict[str, int]]:
+def mdns_response() -> bytes:
     """Build PTR + SRV + compressed A records for studio-test on 192.0.2.8:37000."""
     service = "_adb-tls-pairing._tcp.local"
     instance = "studio-test._adb-tls-pairing._tcp.local"
@@ -36,7 +36,7 @@ def mdns_response() -> tuple[bytes, dict[str, int]]:
     assert host_offset < 0x3FFF
     body += struct.pack("!H", 0xC000 | host_offset)
     body += struct.pack("!HHIH", 1, 1, 120, 4) + bytes([192, 0, 2, 8])
-    return bytes(body), {"host_offset": host_offset}
+    return bytes(body)
 
 
 class FakeSocket:
@@ -69,7 +69,7 @@ class FakeSocket:
 
 class MdnsQueryTests(unittest.TestCase):
     def test_parses_ptr_srv_and_compressed_a_records(self):
-        packet, details = mdns_response()
+        packet = mdns_response()
         records = parse_mdns_records(packet)
         self.assertIn(MdnsRecord("PTR", "_adb-tls-pairing._tcp.local",
                                  "studio-test._adb-tls-pairing._tcp.local"), records)
@@ -78,7 +78,7 @@ class MdnsQueryTests(unittest.TestCase):
         self.assertIn(MdnsRecord("A", "phone.local", "192.0.2.8"), records)
 
     def test_resolves_instance_with_unicast_response_queries(self):
-        packet, _ = mdns_response()
+        packet = mdns_response()
         fake = FakeSocket([packet])
 
         def ready(readers, _writers, _errors, _timeout):
@@ -125,7 +125,7 @@ class MdnsQueryTests(unittest.TestCase):
         )
 
     def test_ignores_unrelated_instances_and_missing_records(self):
-        packet, _ = mdns_response()
+        packet = mdns_response()
         fake = FakeSocket([packet])
         clock = [0.0]
 

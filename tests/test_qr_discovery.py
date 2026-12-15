@@ -8,12 +8,14 @@ from unittest.mock import Mock, call, patch
 
 from adbpilot.client import AdbClient
 from adbpilot.errors import AdbCommandError, AdbPairingError, DeviceSelectionError
-from adbpilot.models import AdbWifiCapabilities, CommandResult, Device
+from adbpilot.models import AdbWifiCapabilities, CommandResult, Device, WirelessPairingResult
 from adbpilot.platform_adapter import PlatformAdapter
 
 
 PAIR = "studio-test _adb-tls-pairing._tcp 192.0.2.8:37000\n"
+PAIR_CONFLICT = "studio-test (2) _adb-tls-pairing._tcp 192.0.2.8:37100\n"
 TARGET = "adb-target _adb-tls-connect._tcp 192.0.2.8:38000\n"
+TARGET_CONFLICT = "adb-target (2) _adb-tls-connect._tcp 192.0.2.8:33961\n"
 OTHER = "adb-other _adb-tls-connect._tcp 192.0.2.9:38000\n"
 
 
@@ -60,7 +62,7 @@ class QrDiscoveryTests(unittest.TestCase):
         self.client.mdns_services.side_effect = [TARGET, PAIR + TARGET + OTHER, OTHER + TARGET]
         self.scan()
         self.client.connect.assert_called_once_with("192.0.2.8:38000")
-        self.resolve.assert_not_called()
+        self.assertEqual(self.resolve.call_args.args, ("adb-target", "_adb-tls-connect._tcp"))
 
     def test_automatic_tls_connection_finishes_without_duplicate_connect(self):
         self.client.mdns_services.side_effect = [TARGET, TARGET + PAIR]
@@ -131,6 +133,7 @@ class QrDiscoveryTests(unittest.TestCase):
         self.assertIn("冲突后缀", str(self.progress))
 
     def test_empty_adb_discovery_restarts_current_server_and_continues(self):
+        self.client.devices.return_value = []
         restarted = False
 
         def restart():
@@ -148,12 +151,39 @@ class QrDiscoveryTests(unittest.TestCase):
         self.assertIn("重启 ADB Server", str(self.progress))
         self.client.connect.assert_called_once_with("192.0.2.8:38000")
 
+    def test_existing_devices_skip_qr_server_restart(self):
+        self.client.restart_current_server = Mock()
+        with self.assertRaisesRegex(DeviceSelectionError, "未发现扫码配对服务"):
+            self.scan(timeout=15)
+        self.client.restart_current_server.assert_not_called()
+        self.assertIn("跳过自动重启 ADB", str(self.progress))
+
     def test_empty_discovery_restarts_are_bounded_when_nothing_appears(self):
+        self.client.devices.return_value = []
         self.client.restart_current_server = Mock()
         with self.assertRaisesRegex(DeviceSelectionError, "未发现扫码配对服务"):
             self.scan(timeout=120)
         self.assertEqual(self.client.restart_current_server.call_count, 2)
         self.client.connect.assert_not_called()
+
+    def test_conflict_connect_instance_is_tried_before_stale_exact_instance(self):
+        self.client.mdns_services.return_value = PAIR + TARGET + TARGET_CONFLICT
+        self.scan()
+        self.client.connect.assert_called_once_with("192.0.2.8:33961")
+
+    def test_pairing_retries_next_candidate_when_first_address_is_unreachable(self):
+        self.client.mdns_services.return_value = PAIR + PAIR_CONFLICT + TARGET
+        self.client.pair = Mock(side_effect=[
+            AdbPairingError("unreachable", 1, "", "", category="pair_unreachable"),
+            WirelessPairingResult("paired_waiting_for_connect", True, False, "192.0.2.8:37000",
+                                  paired_guid="adb-target"),
+        ])
+        self.scan()
+        self.assertEqual([call.args[0] for call in self.client.pair.call_args_list], [
+            "192.0.2.8:37100", "192.0.2.8:37000",
+        ])
+        self.assertIn("尝试下一个地址", str(self.progress))
+        self.client.connect.assert_called_once_with("192.0.2.8:38000")
 
     def test_unicast_mdns_fallback_works_when_adb_cannot_see_wireless_services(self):
         self.client.platform_adapter.system = "windows"
@@ -241,3 +271,13 @@ class BonjourResolverTests(unittest.TestCase):
         self.adapter._resolve_qr_services_unicast.return_value = ["192.0.2.8:37000"]
         self.assertEqual(self.resolve(), "192.0.2.8:37000")
         self.adapter._resolve_qr_services_unicast.assert_called_once()
+
+    def test_darwin_prefers_conflict_variants_over_stale_dns_sd_address(self):
+        self.adapter._dns_sd.side_effect = [[self.lookup], [self.address]]
+        self.adapter._resolve_qr_services_unicast.return_value = [
+            "192.0.2.8:33961", "192.0.2.8:37000",
+        ]
+        self.assertEqual(
+            self.adapter.resolve_qr_services("studio-test", "_adb-tls-connect._tcp", cancelled=lambda: False),
+            ["192.0.2.8:33961", "192.0.2.8:37000"],
+        )

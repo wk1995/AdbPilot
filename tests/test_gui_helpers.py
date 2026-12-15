@@ -439,6 +439,7 @@ class GuiHelperTests(unittest.TestCase):
         self.assertTrue(any("██" in widget.text for widget in labels))
         self.assertNotIn("WIFI:T:ADB", " ".join(widget.text for widget in labels))
         self.assertIn("不能再用", status.value)
+        self.assertIn("不能再用", " ".join(widget.text for widget in labels))
         self.assertIn(restart, actions.children)
 
     def test_successful_qr_pairing_closes_window_without_cancelling(self):
