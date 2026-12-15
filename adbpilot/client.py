@@ -765,16 +765,17 @@ class AdbClient:
 
         def bonjour(name: str, kind: str) -> str | None:
             nonlocal next_lookup
-            if resolver.system != "darwin" or time.monotonic() < next_lookup:
+            if time.monotonic() < next_lookup:
                 return None
             next_lookup = time.monotonic() + 3
             address = resolver.resolve_qr_service(name, kind, cancelled=is_cancelled)
             check_cancelled()
-            if address:
-                stage = "配对" if kind == "_adb-tls-pairing._tcp" else "连接"
-                message = f"ADB 未发现目标，已通过 Bonjour 找到{stage}服务。"
-                self._record("qr-discovery", ok=True, message=message)
-                report(message)
+            if not isinstance(address, str) or ":" not in address:
+                return None
+            stage = "配对" if kind == "_adb-tls-pairing._tcp" else "连接"
+            message = f"ADB 未发现目标，已通过 Bonjour/mDNS 找到{stage}服务。"
+            self._record("qr-discovery", ok=True, message=message)
+            report(message)
             return address
 
         pair_address: str | None = None
@@ -865,7 +866,11 @@ class AdbClient:
             if pair_address:
                 message = "配对成功，但手机尚未上线。请将无线调试主页的 IP 和端口填入「连接地址」并点击「连接」。"
             else:
-                message = "未发现扫码配对服务。请确认手机与电脑在同一局域网，重新生成二维码。仍失败时可重启 ADB 并重新检测。"
+                message = (
+                    "未发现扫码配对服务。请确认手机与电脑在同一局域网，重新生成二维码。"
+                    "Windows 上若手机已扫码仍失败，请检查防火墙是否允许 adb.exe 的 UDP 入站"
+                    "（或改用“使用配对码配对设备”）。"
+                )
             self._record("qr", ok=False, message=message)
             report(message)
             report("扫码配对：退出扫码匹配状态（失败）")

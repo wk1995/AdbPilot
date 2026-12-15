@@ -155,6 +155,16 @@ class QrDiscoveryTests(unittest.TestCase):
         self.assertEqual(self.client.restart_current_server.call_count, 2)
         self.client.connect.assert_not_called()
 
+    def test_unicast_mdns_fallback_works_when_adb_cannot_see_wireless_services(self):
+        self.client.platform_adapter.system = "windows"
+        self.resolve.side_effect = ["192.0.2.8:37000", "192.0.2.8:38000"]
+        self.assertIn("connected", self.scan())
+        self.assertEqual(self.client._run_with_input.call_args.args[0], ["pair", "192.0.2.8:37000"])
+        self.client.connect.assert_called_once_with("192.0.2.8:38000")
+        self.assertIn("mDNS", str(self.progress))
+        for secret in ("studio-test", "private-password", "adb-target"):
+            self.assertNotIn(secret, str(self.progress))
+
 
 class BonjourResolverTests(unittest.TestCase):
     lookup = ("11:12:11.442 studio-test._adb-tls-pairing._tcp.local. can be reached at "
@@ -165,6 +175,7 @@ class BonjourResolverTests(unittest.TestCase):
         self.adapter = PlatformAdapter()
         self.adapter.system = "darwin"
         self.adapter._dns_sd = Mock()
+        self.adapter._resolve_qr_service_unicast = Mock(return_value=None)
 
     def resolve(self):
         return self.adapter.resolve_qr_service("studio-test", "_adb-tls-pairing._tcp", cancelled=lambda: False)
@@ -188,7 +199,15 @@ class BonjourResolverTests(unittest.TestCase):
                 self.adapter._dns_sd.side_effect = [[lookup], [address]]
                 self.assertIsNone(self.resolve())
 
-    def test_no_bonjour_query_on_unsupported_platform(self):
+    def test_unsupported_bonjour_platform_uses_unicast_mdns_fallback(self):
         self.adapter.system = "windows"
-        self.assertIsNone(self.resolve())
+        self.adapter._resolve_qr_service_unicast.return_value = "192.0.2.8:37000"
+        self.assertEqual(self.resolve(), "192.0.2.8:37000")
         self.adapter._dns_sd.assert_not_called()
+        self.adapter._resolve_qr_service_unicast.assert_called_once()
+
+    def test_darwin_uses_unicast_fallback_when_dns_sd_returns_nothing(self):
+        self.adapter._dns_sd.return_value = [""]
+        self.adapter._resolve_qr_service_unicast.return_value = "192.0.2.8:37000"
+        self.assertEqual(self.resolve(), "192.0.2.8:37000")
+        self.adapter._resolve_qr_service_unicast.assert_called_once()
