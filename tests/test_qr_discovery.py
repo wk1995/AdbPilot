@@ -121,6 +121,40 @@ class QrDiscoveryTests(unittest.TestCase):
             self.scan()
         self.client.connect.assert_not_called()
 
+    def test_conflict_suffixed_pairing_service_still_pairs_and_connects(self):
+        self.client.mdns_services.return_value = (
+            "studio-test (2) _adb-tls-pairing._tcp 192.0.2.8:37000\n" + TARGET
+        )
+        self.scan()
+        self.assertEqual(self.client._run_with_input.call_args.args[0], ["pair", "192.0.2.8:37000"])
+        self.client.connect.assert_called_once_with("192.0.2.8:38000")
+        self.assertIn("冲突后缀", str(self.progress))
+
+    def test_empty_adb_discovery_restarts_current_server_and_continues(self):
+        restarted = False
+
+        def restart():
+            nonlocal restarted
+            restarted = True
+
+        def mdns():
+            return PAIR + TARGET if restarted else ""
+
+        self.client.restart_current_server = Mock(side_effect=restart)
+        self.client.mdns_services.side_effect = mdns
+        self.scan()
+        self.client.restart_current_server.assert_called_once()
+        self.client.run.assert_not_called()
+        self.assertIn("重启 ADB Server", str(self.progress))
+        self.client.connect.assert_called_once_with("192.0.2.8:38000")
+
+    def test_empty_discovery_restarts_are_bounded_when_nothing_appears(self):
+        self.client.restart_current_server = Mock()
+        with self.assertRaisesRegex(DeviceSelectionError, "未发现扫码配对服务"):
+            self.scan(timeout=120)
+        self.assertEqual(self.client.restart_current_server.call_count, 2)
+        self.client.connect.assert_not_called()
+
 
 class BonjourResolverTests(unittest.TestCase):
     lookup = ("11:12:11.442 studio-test._adb-tls-pairing._tcp.local. can be reached at "

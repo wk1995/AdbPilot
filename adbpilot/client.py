@@ -26,6 +26,10 @@ from .mdns import ADB_SERVER_START_TIMEOUT_SECONDS, MdnsRecoveryController, Mdns
 
 
 DEFAULT_TIMEOUT = 30
+# Refresh stale ADB mDNS discovery during a QR pairing session. Bounded so a
+# broken setup still reaches the normal timeout message instead of looping.
+QR_DISCOVERY_REFRESH_SECONDS = 10
+QR_DISCOVERY_MAX_RESTARTS = 2
 
 
 class AdbClient:
@@ -756,6 +760,8 @@ class AdbClient:
         start = time.monotonic()
         deadline = start + timeout
         next_lookup = start + 2
+        empty_since: float | None = None
+        restarts = 0
 
         def bonjour(name: str, kind: str) -> str | None:
             nonlocal next_lookup
@@ -777,9 +783,32 @@ class AdbClient:
         collect_until: float | None = None
         while time.monotonic() < deadline:
             services = snapshot()
+            if services:
+                empty_since = None
+            elif not pair_address and not paired_guid:
+                if empty_since is None:
+                    empty_since = time.monotonic()
+                elif (restarts < QR_DISCOVERY_MAX_RESTARTS
+                      and time.monotonic() - empty_since >= QR_DISCOVERY_REFRESH_SECONDS):
+                    restarts += 1
+                    report("扫码配对：ADB 未发现无线调试服务，正在重启 ADB Server 刷新发现…")
+                    self._record("qr-discovery", ok=True, message="ADB 未发现扫码服务，自动重启 ADB Server")
+                    try:
+                        self.restart_current_server()
+                    except (AdbCommandError, OSError, subprocess.SubprocessError) as exc:
+                        report(f"扫码配对：重启 ADB Server 失败：{exc}")
+                    else:
+                        next_lookup = 0
+                    empty_since = time.monotonic()
+                    continue
             if not pair_address:
-                pairing = find_mdns_service(services, name=service_name, service_type="_adb-tls-pairing._tcp")
-                pair_address = pairing["address"] if pairing else bonjour(service_name, "_adb-tls-pairing._tcp")
+                pairing = find_qr_pairing_service(services, service_name)
+                if pairing:
+                    pair_address = pairing["address"]
+                    if pairing["name"].strip() != service_name:
+                        report("扫码配对：检测到手机配对服务名带冲突后缀，正在直接尝试配对。")
+                else:
+                    pair_address = bonjour(service_name, "_adb-tls-pairing._tcp")
                 if pair_address:
                     check_cancelled()
                     report("扫码配对：已发现手机，正在配对")
@@ -1207,6 +1236,24 @@ def find_mdns_service(
         if host is not None and mdns_address_host(service.get("address", "")) != host:
             continue
         return service
+    return None
+
+
+def find_qr_pairing_service(
+    services: list[dict[str, str]],
+    service_name: str,
+) -> dict[str, str] | None:
+    """Find our QR pairing instance, including Android's mDNS conflict suffix."""
+    exact = find_mdns_service(services, name=service_name, service_type="adb-tls-pairing._tcp")
+    if exact is not None:
+        return exact
+    conflict = re.compile(rf"{re.escape(service_name)}\s*\((\d+)\)$")
+    for service in services:
+        if not is_mdns_service_type(service.get("type", ""), "adb-tls-pairing._tcp"):
+            continue
+        match = conflict.fullmatch(service.get("name", "").strip())
+        if match and int(match.group(1)) >= 2:
+            return service
     return None
 
 
