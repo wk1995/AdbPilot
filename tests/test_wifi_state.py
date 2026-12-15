@@ -77,6 +77,7 @@ class WifiParsingTests(unittest.TestCase):
         self.assertEqual(classify_pair_output(0, "", ""), "ambiguous")
         self.assertEqual(classify_pair_failure("", "connection refused"), "pair_unreachable")
         self.assertEqual(classify_pair_failure("", "timed out"), "pair_unreachable")
+        self.assertEqual(classify_pair_failure("", "Failed: Unable to start pairing client."), "pair_unreachable")
         self.assertEqual(classify_pair_failure("Failed: incorrect code", ""), "pair_rejected")
         self.assertEqual(classify_pair_failure("", "something else"), "unknown")
         for category in (

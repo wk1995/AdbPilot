@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import platform
 import re
@@ -11,9 +12,11 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Callable
 
 from .errors import AdbNotFoundError
 from .mdns import SystemMdnsDiscovery, TLS_SERVICE_TYPES, parse_dns_sd_services
+from .mdns_query import resolve_service_instances
 
 
 class PlatformAdapter:
@@ -49,22 +52,102 @@ class PlatformAdapter:
 
     def discover_system_adb_mdns_services(self, *, timeout: float = 1.2) -> SystemMdnsDiscovery:
         """Browse both local TLS service types concurrently under one deadline."""
+        outputs = self._dns_sd([["-B", kind, "local."] for kind in TLS_SERVICE_TYPES], timeout)
+        if outputs is None:
+            return SystemMdnsDiscovery(False)
+        services = [service for output in outputs for service in parse_dns_sd_services(output)]
+        return SystemMdnsDiscovery(True, tuple(dict.fromkeys(services)))
+
+    def resolve_qr_service(
+        self, name: str, service_type: str, *, cancelled: Callable[[], bool],
+    ) -> str | None:
+        """Resolve only the QR instance or paired GUID, never an arbitrary nearby phone."""
+        addresses = self.resolve_qr_services(name, service_type, cancelled=cancelled)
+        return addresses[0] if addresses else None
+
+    def resolve_qr_services(
+        self, name: str, service_type: str, *, cancelled: Callable[[], bool],
+    ) -> list[str]:
+        """Resolve every active address for the exact instance and conflict variants."""
+        if (service_type not in TLS_SERVICE_TYPES
+                or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}", name) or cancelled()):
+            return []
+        dns_sd_address = ""
+        if self.system == "darwin":
+            dns_sd_address = self._resolve_with_dns_sd(name, service_type, cancelled=cancelled) or ""
+            if cancelled():
+                return [dns_sd_address] if dns_sd_address else []
+        merged = list(self._resolve_qr_services_unicast(name, service_type, cancelled=cancelled))
+        if dns_sd_address and dns_sd_address not in merged:
+            merged.append(dns_sd_address)
+        return merged
+
+    def _resolve_with_dns_sd(
+        self, name: str, service_type: str, *, cancelled: Callable[[], bool],
+    ) -> str | None:
+        lookup = self._dns_sd([["-L", name, service_type, "local."]], 0.7)
+        if not lookup or cancelled():
+            return None
+        instance = re.escape(f"{name}.{service_type}.local.")
+        targets = re.findall(
+            rf"^\S+\s+{instance} can be reached at ([\w.-]+\.local\.):(\d{{1,5}}) \(interface (\d+)\)",
+            lookup[0], re.MULTILINE | re.IGNORECASE,
+        )
+        if len({(host, port) for host, port, _ in targets}) != 1:
+            return None
+        host, port, _ = targets[0]
+        if not 1 <= int(port) <= 65535 or host.startswith("-"):
+            return None
+        records = self._dns_sd([["-G", "v4", host]], 0.5)
+        if not records or cancelled():
+            return None
+        interfaces = {interface for _, _, interface in targets}
+        active = set()
+        for line in records[0].splitlines():
+            fields = line.split()
+            if (len(fields) < 6 or fields[3] not in interfaces
+                    or fields[4].lower() != host.lower() or fields[1] not in {"Add", "Rmv"}):
+                continue
+            try:
+                ip = ipaddress.IPv4Address(fields[5])
+            except ValueError:
+                continue
+            if ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
+                continue
+            key = (fields[3], ip)
+            if fields[1] == "Add":
+                active.add(key)
+            else:
+                active.discard(key)
+        addresses = {f"{ip}:{port}" for _, ip in active}
+        return addresses.pop() if len(addresses) == 1 else None
+
+    def _resolve_qr_services_unicast(
+        self, name: str, service_type: str, *, cancelled: Callable[[], bool],
+    ) -> list[str]:
+        """Fallback for hosts whose firewall drops inbound multicast for adb."""
+        if self._mdns_closed:
+            return []
+        return resolve_service_instances(name, service_type, cancelled=cancelled)
+
+    def _dns_sd(self, queries: list[list[str]], timeout: float) -> list[str] | None:
+        """Run streaming Bonjour queries with a shared deadline and shutdown handling."""
         executable = shutil.which("dns-sd", path=self.env.get("PATH", os.defpath))
         if executable is None and self.system == "darwin" and Path("/usr/bin/dns-sd").is_file():
             executable = "/usr/bin/dns-sd"
         if executable is None:
-            return SystemMdnsDiscovery(False)
+            return None
         processes: list[subprocess.Popen] = []
-        services = []
+        outputs = []
         deadline = time.monotonic() + max(0.1, min(timeout, 5))
         try:
             # Hold the registration lock through spawn so shutdown cannot miss a child.
             with self._mdns_lock:
                 if self._mdns_closed:
-                    return SystemMdnsDiscovery(False)
-                for service_type in TLS_SERVICE_TYPES:
+                    return None
+                for query in queries:
                     process = subprocess.Popen(
-                        [executable, "-B", service_type, "local."],
+                        [executable, *query],
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         text=True,
@@ -82,13 +165,13 @@ class PlatformAdapter:
                 else:
                     # A browser normally runs until stopped. An early failure is not evidence.
                     if process.returncode != 0:
-                        return SystemMdnsDiscovery(False)
+                        return None
                 if re.search(r"\bError code\s+-?\d+", output):
-                    return SystemMdnsDiscovery(False)
-                services.extend(parse_dns_sd_services(output))
-            return SystemMdnsDiscovery(True, tuple(dict.fromkeys(services)))
+                    return None
+                outputs.append(output)
+            return outputs
         except (OSError, subprocess.SubprocessError):
-            return SystemMdnsDiscovery(False)
+            return None
         finally:
             for process in processes:
                 try:

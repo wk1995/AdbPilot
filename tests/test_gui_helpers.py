@@ -385,13 +385,14 @@ class GuiHelperTests(unittest.TestCase):
 
     def test_close_cancels_discovery_before_destroying_gui(self):
         gui = SimpleNamespace(
-            mdns_stop=threading.Event(), mdns_adapter=Mock(),
+            mdns_stop=threading.Event(), mdns_adapter=Mock(), qr_pair_cancel_event=threading.Event(),
             _stop_macos_floating_window=Mock(), floating_window=None,
             destroy=Mock(),
         )
         gui.destroy.side_effect = lambda: self.assertTrue(gui.mdns_stop.is_set())
         AdbPilotGui._close_app(gui)
         gui.mdns_adapter.cancel_mdns_discovery.assert_called_once()
+        self.assertTrue(gui.qr_pair_cancel_event.is_set())
         gui.destroy.assert_called_once()
 
     def test_generate_adb_qr_pairing_payload(self):
@@ -438,6 +439,7 @@ class GuiHelperTests(unittest.TestCase):
         self.assertTrue(any("██" in widget.text for widget in labels))
         self.assertNotIn("WIFI:T:ADB", " ".join(widget.text for widget in labels))
         self.assertIn("不能再用", status.value)
+        self.assertIn("重新生成", " ".join(widget.text for widget in labels))
         self.assertIn(restart, actions.children)
 
     def test_successful_qr_pairing_closes_window_without_cancelling(self):
@@ -460,6 +462,8 @@ class GuiHelperTests(unittest.TestCase):
 
         def capture_run_async(_self, _label, _work, on_done, _on_error):
             nonlocal done
+            self.assertNotIn("studio-test", _label)
+            self.assertNotIn("secret", _label)
             done = on_done
 
         gui._run_async = lambda *args: capture_run_async(gui, *args)
