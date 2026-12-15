@@ -165,7 +165,18 @@ class QrDiscoveryTests(unittest.TestCase):
         for secret in ("studio-test", "private-password", "adb-target"):
             self.assertNotIn(secret, str(self.progress))
 
-    def test_conflict_suffixed_connect_instances_are_all_tried(self):
+    def test_conflict_suffixed_connect_instances_stop_after_first_success(self):
+        self.client.platform_adapter.system = "windows"
+        self.client.platform_adapter.resolve_qr_services = Mock(side_effect=[
+            ["192.0.2.8:37000"],
+            ["192.0.2.8:33961", "192.0.2.8:33343"],
+        ])
+        result = self.scan()
+        self.client.connect.assert_called_once_with("192.0.2.8:33961")
+        self.assertIn("192.0.2.8:33961: connected", result)
+        self.assertNotIn("部分设备连接失败", result)
+
+    def test_failed_connect_candidate_falls_back_to_next_address(self):
         self.client.platform_adapter.system = "windows"
         self.client.platform_adapter.resolve_qr_services = Mock(side_effect=[
             ["192.0.2.8:37000"],
@@ -178,7 +189,7 @@ class QrDiscoveryTests(unittest.TestCase):
             call("192.0.2.8:33343"),
         ])
         self.assertIn("192.0.2.8:33343: connected", result)
-        self.assertIn("部分设备连接失败", result)
+        self.assertNotIn("部分设备连接失败", result)
 
 
 class BonjourResolverTests(unittest.TestCase):

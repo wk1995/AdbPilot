@@ -888,7 +888,13 @@ class AdbClient:
             report("扫码配对：退出扫码匹配状态（失败）")
             raise DeviceSelectionError(message)
 
-        if len(discovered) > 1:
+        single_target = bool(paired_guid)
+        if single_target:
+            if len(discovered) > 1:
+                report(f"扫码配对：发现 {len(discovered)} 个连接地址，将依次尝试")
+            else:
+                report("扫码配对：已发现 1 个连接地址，正在建立连接")
+        elif len(discovered) > 1:
             report(f"扫码配对：本次发现 {len(discovered)} 台设备，将分别建立连接")
         else:
             report("扫码配对：已发现 1 台设备，正在建立连接")
@@ -904,10 +910,16 @@ class AdbClient:
                 check_cancelled()
                 failures.append(f"{address}: {exc}")
                 report(f"扫码配对：连接失败 {address}")
+                if single_target:
+                    report("扫码配对：该地址不可用，尝试下一个连接地址")
                 continue
             check_cancelled()
             outputs.append(f"{address}: {connect_output}" if connect_output else address)
             report(f"扫码配对：连接完成 {address}")
+            if single_target:
+                # Other addresses are stale instances of the same phone.
+                failures.clear()
+                break
 
         if not outputs:
             message = ("已配对，但连接失败。请使用无线调试主页的连接地址重试。" if pair_address
